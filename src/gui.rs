@@ -4,6 +4,7 @@ mod design;
 #[path = "gui_tests.rs"]
 mod tests;
 use anyhow::{Context, Result};
+use design::Symbol;
 use eframe::egui::{self, Color32, RichText};
 use egui_plot::{Line, Plot, PlotPoints, Points};
 use open_room::{
@@ -11,12 +12,13 @@ use open_room::{
     device::{self, Device},
     dsp::{self, Point},
     listening::{CurvePreset, Placement},
-    measurement::{self, PairCapture},
-    nad_stimulus, nad_transfer, nad_upload, nad_v2, resample,
+    measurement::{self, PairCapture, PositionState},
+    nad_filters::{self, FilterRow, PlayerFilters},
+    nad_stimulus, nad_transfer, nad_upload, nad_v2, native_dsp, resample,
     session::{Measurement, Session},
 };
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     sync::mpsc::{self, Receiver},
     sync::{
         atomic::{AtomicBool, Ordering},
@@ -28,7 +30,13 @@ use std::{
 pub fn run(address: Option<String>, demo: bool) -> Result<()> {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_inner_size([1280., 860.])
+            .with_icon(eframe::icon_data::from_png_bytes(include_bytes!(
+                "../assets/OpenWave.png"
+            ))?)
+            .with_fullsize_content_view(true)
+            .with_title_shown(false)
+            .with_titlebar_shown(false)
+            .with_inner_size([1150., 805.])
             .with_min_inner_size([980., 720.]),
         ..Default::default()
     };
@@ -45,7 +53,7 @@ pub fn run(address: Option<String>, demo: bool) -> Result<()> {
 
 enum Done {
     Devices(Vec<Device>, Vec<String>),
-    Native(nad_v2::NativeDevice, String, u16),
+    Native(Box<PlayerState>),
     Audio(
         Vec<audio::AudioInput>,
         Vec<audio::AudioInput>,
@@ -56,12 +64,140 @@ enum Done {
     Measurement(Measurement),
     Measurements(PairCapture),
     Progress(String),
-    Filter(Vec<f32>),
+    Filters(BTreeMap<usize, Vec<f32>>, Vec<String>),
     Message(String),
     Package(nad_transfer::TransferPackage),
     Upload(nad_upload::UploadReceipt),
 }
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CaptureRoute {
+    Mac,
+    Network,
+    Wav,
+}
+
+struct PlayerState {
+    address: String,
+    port: u16,
+    native: Option<nad_v2::NativeDevice>,
+    filters: Option<PlayerFilters>,
+    message: String,
+    warning: Option<String>,
+}
+
+impl PlayerState {
+    fn load(address: String, port: u16) -> Result<Done> {
+        let native = nad_v2::inspect(&address, port)?;
+        let message = format!(
+            "Native service verified · {} {} · {} speakers",
+            native.manufacturer, native.model, native.speakers
+        );
+        let (filters, warning) = if native.manufacturer == "NAD" && native.model == "M10" {
+            match PlayerFilters::read(&address, port) {
+                Ok(list) => (Some(list), None),
+                Err(e) => (None, Some(format!("Filter removal unavailable. {e:#}"))),
+            }
+        } else {
+            (None, None)
+        };
+        Ok(Done::Native(Box::new(Self {
+            address,
+            port,
+            native: Some(native),
+            filters,
+            message,
+            warning,
+        })))
+    }
+
+    fn remove(list: PlayerFilters, address: String, index: u32, name: String) -> Result<Done> {
+        let port = list.endpoint().port();
+        let filters = list.remove(index)?;
+        // A later failure to refresh upload capabilities must never be reported
+        // as a failed deletion, which might prompt a second attempt.
+        let (native, warning) = match nad_v2::inspect(&address, port) {
+            Ok(d) => (Some(d), None),
+            Err(_) => (
+                None,
+                Some("Filter removed. Refresh amplifier capabilities before exporting.".into()),
+            ),
+        };
+        Ok(Done::Native(Box::new(Self {
+            address,
+            port,
+            native,
+            filters: Some(filters),
+            message: format!("Removed “{name}” from the player and verified the empty slot."),
+            warning,
+        })))
+    }
+}
+
+fn filter_list(
+    ui: &mut egui::Ui,
+    player: &str,
+    address: &str,
+    rows: &[FilterRow<'_>],
+    pending: &mut Option<u32>,
+) -> Option<u32> {
+    ui.separator();
+    ui.horizontal(|ui| {
+        ui.strong("Dirac filters");
+        design::caption(ui, format!("{player} · {} saved", rows.len()));
+    });
+    let mut confirmed = None;
+    if let Some(row) = rows
+        .iter()
+        .find(|row| Some(row.index) == *pending && row.removable)
+    {
+        ui.label(format!("Remove “{}” from {player}?", row.name));
+        design::caption(
+            ui,
+            format!("NAD M10 · {address} · Filter index {}", row.index),
+        );
+        ui.label("This permanently removes the filter from the player. Your saved projects stay on this Mac.");
+        ui.horizontal(|ui| {
+            if ui.button("Cancel").clicked() || ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+                *pending = None;
+            } else if ui
+                .button(egui::RichText::new("Remove filter").color(ui.visuals().error_fg_color))
+                .clicked()
+            {
+                confirmed = Some(row.index);
+                *pending = None;
+            }
+        });
+    } else {
+        *pending = None;
+        if rows.is_empty() {
+            ui.label("No saved Dirac filters.");
+        }
+        for row in rows {
+            ui.push_id(row.index, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    design::caption(ui, format!("Index {}", row.index));
+                    ui.label(row.name);
+                    if row.active {
+                        ui.colored_label(ui.visuals().hyperlink_color, "Active");
+                    } else if row.removable {
+                        if ui.button("Remove…").clicked() {
+                            *pending = Some(row.index);
+                        }
+                    } else {
+                        design::caption(ui, "Protected · identity or format unavailable");
+                    }
+                })
+            });
+        }
+        if rows.iter().any(|row| row.active) {
+            ui.small("To remove the active filter, switch to another filter or turn Dirac off in BluOS, then refresh amplifier capabilities.");
+        }
+    }
+    confirmed
+}
+
 struct App {
+    route: CaptureRoute,
     session: Session,
     tab: usize,
     address: String,
@@ -70,6 +206,8 @@ struct App {
     native_endpoint: Option<(String, u16)>,
     native_package: Option<nad_transfer::TransferPackage>,
     native_slot: u32,
+    saved_filters: Option<PlayerFilters>,
+    pending_removal: Option<u32>,
     transfer_ack: bool,
     inputs: Vec<audio::AudioInput>,
     outputs: Vec<audio::AudioInput>,
@@ -77,14 +215,13 @@ struct App {
     output: String,
     input_channel: usize,
     output_channels: [usize; 2],
-    channel: usize,
+    wav_channel: usize,
     seconds: f64,
     status: String,
     error: Option<String>,
     job: Option<Receiver<std::result::Result<Done, String>>>,
     measuring_pair: bool,
-    filter: Vec<f32>,
-    filter_channel: usize,
+    filters: BTreeMap<usize, Vec<f32>>,
     plot_edit: bool,
     play_ack: bool,
     network_ack: bool,
@@ -95,6 +232,8 @@ struct App {
     preset_preview: Option<CurvePreset>,
     previous_target: Option<Vec<Point>>,
     show_help: bool,
+    jump_to_responses: bool,
+    logo: Option<egui::TextureHandle>,
 }
 impl App {
     fn new(address: Option<String>, demo: bool) -> Self {
@@ -115,6 +254,7 @@ impl App {
             } else {
                 Session::default()
             },
+            route: CaptureRoute::Mac,
             tab: if demo { 2 } else { 0 },
             address: address.clone().unwrap_or_default(),
             devices: vec![],
@@ -122,6 +262,8 @@ impl App {
             native_endpoint: None,
             native_package: None,
             native_slot: 1,
+            saved_filters: None,
+            pending_removal: None,
             transfer_ack: false,
             inputs: vec![],
             outputs: vec![],
@@ -129,14 +271,13 @@ impl App {
             output: String::new(),
             input_channel: 0,
             output_channels: [0, 1],
-            channel: 0,
+            wav_channel: 0,
             seconds: 8.,
             status: "Ready. Choose your player and microphone.".into(),
             error: None,
             job: None,
             measuring_pair: false,
-            filter: vec![],
-            filter_channel: 0,
+            filters: BTreeMap::new(),
             plot_edit: false,
             play_ack: false,
             network_ack: false,
@@ -147,6 +288,8 @@ impl App {
             preset_preview: None,
             previous_target: None,
             show_help: false,
+            jump_to_responses: false,
+            logo: None,
         }
     }
     fn start<F>(&mut self, label: &str, f: F)
@@ -172,6 +315,21 @@ impl App {
             let _ = tx.send(result);
         });
     }
+    fn clear_player(&mut self) {
+        self.saved_filters = None;
+        self.pending_removal = None;
+        self.native = None;
+        self.native_endpoint = None;
+        self.native_package = None;
+        self.transfer_ack = false;
+        self.network_ack = false;
+    }
+
+    fn reset_playback(&mut self) {
+        self.play_ack = false;
+        self.network_ack = false;
+    }
+
     fn refresh_audio(&mut self) {
         self.start("Finding microphones and audio outputs…", || {
             let devices = audio::device_snapshot()?;
@@ -211,43 +369,57 @@ impl App {
                     self.error = Some(e)
                 }
                 Ok(Done::Devices(ds, warnings)) => {
-                    self.native = None;
-                    self.native_endpoint = None;
-                    self.native_package = None;
-                    self.transfer_ack = false;
+                    self.clear_player();
                     self.status = if ds.is_empty() {
                         "No players found. Check the same network and OpenWave’s Local Network access in System Settings, or enter the player IP and Connect.".into()
                     } else {
-                        format!("Connected to {} player(s).", ds.len())
+                        format!(
+                            "Found {} {}.",
+                            ds.len(),
+                            if ds.len() == 1 { "player" } else { "players" }
+                        )
                     };
                     if ds.is_empty() && !warnings.is_empty() {
                         self.error = Some(warnings.join("\n"));
                     }
-                    if self.address.is_empty() {
-                        if let Some(d) = ds.first() {
-                            self.address = d.address.clone();
-                        }
+                    if let [player] = ds.as_slice() {
+                        self.address = player.address.clone();
                     }
                     self.devices = ds;
                 }
-                Ok(Done::Native(d, address, port)) => {
-                    self.native_package = None;
-                    self.transfer_ack = false;
-                    self.native_endpoint = Some((address, port));
-                    self.status = format!(
-                        "Native service verified: {} {} · {} speakers",
-                        d.manufacturer, d.model, d.speakers
-                    );
-                    self.native = Some(d);
+                Ok(Done::Native(state)) => {
+                    self.clear_player();
+                    let PlayerState {
+                        address,
+                        port,
+                        native,
+                        filters,
+                        message,
+                        warning,
+                    } = *state;
+                    self.address = address.clone();
+                    if let Some(player) = self.devices.iter_mut().find(|d| d.address == address) {
+                        if let Some(list) = &filters {
+                            player.dirac_active = Some(list.filtering_enabled());
+                        }
+                    }
+                    self.native_endpoint = native.as_ref().map(|_| (address, port));
+                    self.native = native;
+                    self.saved_filters = filters;
+                    self.status = message;
+                    self.error = warning;
                 }
                 Ok(Done::Audio(i, o, preferred_input, preferred_output)) => {
+                    self.reset_playback();
                     if !i.iter().any(|d| d.name == self.input) {
+                        self.input_channel = 0;
                         self.input = preferred_input
                             .filter(|n| i.iter().any(|d| d.name == *n))
                             .or_else(|| i.first().map(|d| d.name.clone()))
                             .unwrap_or_default();
                     }
                     if !o.iter().any(|d| d.name == self.output) {
+                        self.output_channels = [0, 1];
                         self.output = preferred_output
                             .filter(|n| o.iter().any(|d| d.name == *n))
                             .or_else(|| o.first().map(|d| d.name.clone()))
@@ -255,42 +427,67 @@ impl App {
                     }
                     self.inputs = i;
                     self.outputs = o;
-                    self.status = "Audio device list updated.".into()
+                    self.status = if self.input.is_empty() {
+                        "No microphones found. Connect a microphone and refresh devices.".into()
+                    } else {
+                        "Ready".into()
+                    }
                 }
                 Ok(Done::Session(s)) => {
                     self.session = s;
-                    self.channel = 0;
+                    self.jump_to_responses = false;
+                    self.wav_channel = 0;
+                    self.high_plane = true;
+                    self.reset_playback();
+                    self.plot_edit = false;
                     self.placement = Placement::Main;
                     self.preset_preview = None;
                     self.previous_target = None;
                     self.invalidate();
-                    self.tab = 2;
-                    self.status = format!(
-                        "Loaded {} measured responses.",
-                        self.session.measurements.len()
-                    )
+                    self.select_next_placement();
+                    self.tab = if self.session.measurements.is_empty() {
+                        0
+                    } else {
+                        2
+                    };
+                    self.status = format!("Loaded {} responses.", self.session.measurements.len())
                 }
                 Ok(Done::Measurement(m)) => {
-                    let needs_review = !m.included;
+                    let name = speaker_name(m.channel);
                     let placement = m.placement;
                     self.session.measurements.push(m);
-                    if placement.is_some_and(|p| {
-                        measurement::position_complete(&self.session.measurements, p)
-                    }) {
-                        self.select_next_placement();
-                    }
                     self.invalidate();
-                    self.status = if needs_review {
-                        "Recording saved. Review the new position before including it in curve averaging.".into()
-                    } else {
-                        "Response saved for the selected speaker.".into()
+                    self.status = format!("{name} response added.");
+                    if let Some(point) = placement {
+                        let state = measurement::position_state(&self.session.measurements, point);
+                        if state.complete() {
+                            self.wav_channel = 0;
+                            self.select_next_placement();
+                        } else if matches!(
+                            state,
+                            PositionState::LeftOnly | PositionState::RightOnly
+                        ) {
+                            self.wav_channel = usize::from(state == PositionState::LeftOnly);
+                            self.status = format!(
+                                "{name} added. Choose the other recording for point {}.",
+                                point.number()
+                            );
+                        }
                     }
                 }
-                Ok(Done::Filter(f)) => {
-                    self.filter = f;
-                    self.filter_channel = self.channel;
-                    self.status =
-                        "Independent FIR calculated. Export it for a local convolver.".into()
+                Ok(Done::Filters(filters, errors)) => {
+                    self.status = match filters.len() {
+                        0 => "No filters calculated.".into(),
+                        1 => format!(
+                            "{} filter ready to save.",
+                            speaker_name(*filters.keys().next().unwrap())
+                        ),
+                        count => format!("{count} filters ready to save."),
+                    };
+                    if !errors.is_empty() {
+                        self.error = Some(errors.join("\n"));
+                    }
+                    self.filters.extend(filters);
                 }
                 Ok(Done::Message(s)) => self.status = s,
                 Ok(Done::Package(p)) => {
@@ -299,10 +496,7 @@ impl App {
                 }
                 Ok(Done::Upload(receipt)) => {
                     self.status = format!("Transfer acknowledged for {} and slot identity checked. Applied sound is unverified. Read amplifier capabilities again to refresh slots.", receipt.name);
-                    self.native = None;
-                    self.native_endpoint = None;
-                    self.native_package = None;
-                    self.transfer_ack = false;
+                    self.clear_player();
                 }
             }
         }
@@ -315,7 +509,7 @@ impl App {
         self.invalidate();
         if let Some(failure) = pair.failure {
             self.status = format!(
-                "Position incomplete · {count} of 2 responses saved. Keep the microphone here."
+                "Position incomplete · {count} of 2 responses recorded. Keep the microphone here."
             );
             self.error = Some(failure);
         } else if count == 2 {
@@ -330,14 +524,17 @@ impl App {
             } else if all_complete {
                 "All 13 positions measured for both speakers. Continue to Shape sound.".into()
             } else if needs_review {
-                "Both speakers recorded. Review the responses before including them in averaging; then move to the next position.".into()
+                "Both speakers recorded. Review the takes below before including them.".into()
             } else {
-                "Both speakers measured. Move the microphone to the next position.".into()
+                format!(
+                    "Both speakers measured. Move the microphone to point {}.",
+                    self.placement.number()
+                )
             };
         }
     }
     fn invalidate(&mut self) {
-        self.filter.clear();
+        self.filters.clear();
         self.averages.clear();
         self.native_package = None;
         self.transfer_ack = false;
@@ -354,7 +551,7 @@ impl App {
     }
     fn open_session(&mut self) {
         if let Some(path) = rfd::FileDialog::new()
-            .add_filter("OpenRoom session", &["json"])
+            .add_filter("OpenWave session", &["json"])
             .pick_file()
         {
             self.start("Opening session…", move || {
@@ -374,51 +571,73 @@ impl App {
             });
         }
     }
+    fn read_player(&mut self, address: String, port: u16) {
+        self.clear_player();
+        self.address = address.clone();
+        self.start(
+            "Reading amplifier capabilities and saved filters…",
+            move || PlayerState::load(address, port),
+        );
+    }
+    fn draw_saved_filters(&mut self, ui: &mut egui::Ui) {
+        let Some(list) = &self.saved_filters else {
+            return;
+        };
+        let rows: Vec<_> = list.rows().collect();
+        let Some(index) = filter_list(
+            ui,
+            list.player(),
+            &list.endpoint().to_string(),
+            &rows,
+            &mut self.pending_removal,
+        ) else {
+            return;
+        };
+        let Some(row) = rows.iter().find(|row| row.index == index && row.removable) else {
+            return;
+        };
+        let name = row.name.to_owned();
+        let address = self.address.clone();
+        let Some(list) = self.saved_filters.take() else {
+            return;
+        };
+        self.clear_player();
+        self.start(
+            "Checking the selected filter and removing it…",
+            move || PlayerState::remove(list, address, index, name),
+        );
+    }
     fn draw_devices(&mut self, ui: &mut egui::Ui) {
         design::intro(
             ui,
-            "01 / SET UP",
-            "A better sound starts here",
-            "Bring in your measurements or connect your system to begin a guided session.",
+            "Audio setup",
+            "Choose your audio devices or import a project. Player discovery is optional for Mac output.",
         );
         design::card(ui).show(ui, |ui| {
             ui.set_width(ui.available_width());
-            ui.label(
-                RichText::new("Already measured with Dirac Live?")
-                    .size(18.)
-                    .strong(),
-            );
-            ui.label("Use your saved project to start shaping the sound straight away.");
-            if design::primary(ui, "Import measurements…", true).clicked() {
-                self.import_project();
-            }
-            ui.small("Reads saved response graphs. Your original project stays intact.");
-        });
-        ui.add_space(16.);
-        design::card(ui).show(ui, |ui| {
-        ui.set_width(ui.available_width());
-        ui.label(RichText::new("1. Find your amplifier").size(18.).strong());
-        ui.label("Keep your Mac and BluOS player on the same network. Find players searches for compatible systems.");
-        ui.add_space(14.);
-        ui.horizontal(|ui| {
-            ui.label("Player address");
-            ui.scope(|ui| {
-                ui.visuals_mut().extreme_bg_color = ui.visuals().faint_bg_color;
-                ui.add(egui::TextEdit::singleline(&mut self.address).hint_text("192.168.1.20 or IP:port").desired_width(250.));
-            });
-            if ui.button("Connect").clicked() {
-                let ip = self.address.clone();
-                self.start("Reading player identity…", move || {
-                    Ok(Done::Devices(vec![device::probe(&ip)?], vec![]))
-                })
-            }
-            if ui.button("Find players").clicked() {
-                self.start("Searching for players with Bonjour and UPnP…", || {
-                    let report = device::discover_report()?;
-                    Ok(Done::Devices(report.devices, report.warnings))
+            ui.horizontal(|ui| {
+                design::section(ui,Symbol::Player,"Amplifier","Keep your Mac and player on the same network.");
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui|{
+                    if design::primary(ui,"Find players",true).clicked(){
+                        self.clear_player();
+                        self.start("Searching for players with Bonjour and UPnP…", || {
+                            let report = device::discover_report()?;
+                            Ok(Done::Devices(report.devices, report.warnings))
+                        });
+                    }
                 });
-            }
-        });
+            });
+            ui.separator();
+            ui.horizontal(|ui| {
+                field_label(ui,"Player address");
+                let width=(ui.available_width()-105.).min(350.);
+                if ui.add(egui::TextEdit::singleline(&mut self.address).hint_text("IP address or IP:port").margin(egui::Margin::symmetric(9.,6.)).desired_width(width)).changed(){self.clear_player();self.status="Enter the player address and choose Connect.".into();}
+                if ui.add_enabled(!self.address.trim().is_empty(),egui::Button::new("Connect")).clicked() {
+                    self.clear_player();
+                    let ip=self.address.trim().to_owned();
+                    self.start("Reading player identity…", move || Ok(Done::Devices(vec![device::probe(&ip)?],vec![])));
+                }
+            });
         for d in self.devices.clone() {
             design::card(ui).show(ui, |ui| {
                 ui.horizontal(|ui| {
@@ -426,52 +645,33 @@ impl App {
                     ui.heading(&d.name);
                     ui.label(format!("NAD {} · BluOS {}", d.model, d.firmware));
                 });
-                ui.label(&d.address);
-                ui.label(match d.dirac_active {
-                    Some(true) => "A Dirac filter is currently active.",
-                    Some(false) => "Dirac filtering is currently off.",
-                    None => "Dirac filtering state was not reported.",
-                });
-                if let Some(native) = &d.dirac_interface {
-                    ui.label("Native Dirac service detected.");
-                    if native.version == 2 && ui.button("Read amplifier capabilities").clicked() {
-                        let address = d.address.clone();
-                        let port = native.control_port;
-                        self.start("Reading amplifier capabilities…", move || {
-                            Ok(Done::Native(
-                                nad_v2::inspect(&address, port)?,
-                                address,
-                                port,
-                            ))
-                        });
-                    }
+                design::caption(ui,&d.address);
+                if self.saved_filters.is_none() || self.address!=d.address || d.dirac_active!=Some(true) {
+                    ui.label(match d.dirac_active {
+                        Some(true) => "A Dirac filter is currently active.",
+                        Some(false) => "Dirac filtering is currently off.",
+                        None => "Dirac filtering state was not reported.",
+                    });
                 }
-                if ui.button("Use this player").clicked() {
-                    if self
-                        .native_endpoint
-                        .as_ref()
-                        .is_some_and(|(address, _)| address != &d.address)
-                    {
-                        self.native = None;
-                        self.native_endpoint = None;
-                        self.native_package = None;
-                        self.transfer_ack = false;
-                    }
-                    self.address = d.address;
+                if let Some(native) = d.dirac_interface.filter(|n|n.version==2) {
+                    let active=self.native_endpoint.as_ref().is_some_and(|(a,_)|a==&d.address);
+                    let action=if active {"Refresh amplifier capabilities"} else {"Read amplifier capabilities"};
+                    ui.horizontal_wrapped(|ui|{
+                        if ui.button(action).clicked(){ self.read_player(d.address,native.control_port); }
+                        if !active && d.model=="M10" {design::caption(ui,"Includes saved Dirac filters");}
+                    });
                 }
             });
         }
         if let Some(d) = &self.native {
-            if let Some((address, _)) = &self.native_endpoint {
-                ui.label(format!("Amplifier capabilities from {address}"));
-            }
+
             ui.label(format!(
                 "Native connection verified · {} speakers · {}",
                 d.speakers, d.model
             ));
-            for slot in &d.slots {
-                if !slot.name.is_empty() {
-                    ui.label(format!("Saved filter: {}", slot.name));
+            if self.saved_filters.is_none() {
+                for slot in d.slots.iter().filter(|s|s.index<nad_filters::USER_SLOTS && !s.name.is_empty()) {
+                    ui.label(format!("Saved filter · {}", slot.name));
                 }
             }
             if let Some(m) = &d.measurement {
@@ -484,36 +684,48 @@ impl App {
                 }
             }
         }
+        self.draw_saved_filters(ui);
         });
-        ui.add_space(16.);
+        ui.add_space(6.);
         design::card(ui).show(ui, |ui| {
-        ui.set_width(ui.available_width());
-        ui.horizontal(|ui| {
-            ui.label(RichText::new("2. Choose your microphone").size(18.).strong());
-            if ui.button("Refresh devices").clicked() {
-                self.refresh_audio();
+            ui.set_width(ui.available_width());
+            ui.horizontal(|ui| {
+                design::section(ui,Symbol::Mic,"Audio devices","Choose the microphone and stereo output for local measurements.");
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center),|ui|{
+                    if ui.button("Refresh devices").clicked(){ self.refresh_audio(); }
+                });
+            });
+            ui.separator();
+            let old_input=self.input.clone();
+            let old_output=self.output.clone();
+            let old_channels=(self.input_channel,self.output_channels);
+            selector(ui, "Microphone", "input", &mut self.input, &self.inputs);
+            selector(ui, "Playback output", "output", &mut self.output, &self.outputs);
+            if old_input!=self.input {self.input_channel=0;}
+            if old_output!=self.output {self.output_channels=[0,1];}
+            let inputs=self.inputs.iter().find(|d|d.name==self.input).map_or(0,|d|d.channels as usize);
+            let outputs=self.outputs.iter().find(|d|d.name==self.output).map_or(0,|d|d.channels as usize);
+            if self.input_channel>=inputs {self.input_channel=0;}
+            if self.output_channels.iter().any(|ch| *ch>=outputs) {self.output_channels=[0,1];}
+            if inputs>1 || outputs>=2 {
+                ui.collapsing("Channel routing",|ui|{
+                    ui.horizontal_wrapped(|ui|{
+                        if inputs>1 {physical_channel(ui,"Microphone",&mut self.input_channel,inputs);}
+                        if outputs>=2 {
+                            physical_channel(ui,"Left output",&mut self.output_channels[0],outputs);
+                            physical_channel(ui,"Right output",&mut self.output_channels[1],outputs);
+                        }
+                    });
+                    if self.output_channels[0]==self.output_channels[1]{
+                        ui.colored_label(ui.visuals().warn_fg_color,"Left and right outputs must be different.");
+                    }
+                });
             }
-        });
-        selector(ui, "Microphone", "input", &mut self.input, &self.inputs);
-        selector(
-            ui,
-            "Playback output",
-            "output",
-            &mut self.output,
-            &self.outputs,
-        );
-        ui.horizontal(|ui| {
-            physical_channel(ui, "Microphone channel", &mut self.input_channel);
-            physical_channel(ui, "Left output channel", &mut self.output_channels[0]);
-            physical_channel(ui, "Right output channel", &mut self.output_channels[1]);
-        });
-        if ui
-            .add_enabled(
-                !self.input.is_empty(),
-                egui::Button::new("Check microphone · 2 seconds, no playback"),
-            )
-            .clicked()
-        {
+            if old_input!=self.input || old_output!=self.output || old_channels!=(self.input_channel,self.output_channels){self.reset_playback();}
+            ui.separator();
+            ui.horizontal_wrapped(|ui|{
+                field_label(ui,"Input check");
+                if ui.add_enabled(!self.input.is_empty(),egui::Button::new("Check microphone")).clicked() {
             let input = self.input.clone();
             let ch = self.input_channel;
             let rate = self
@@ -542,87 +754,202 @@ impl App {
                 Ok(Done::Message(message))
             });
         }
-        ui.label("For local sweeps, route the selected stereo Mac output into the M10’s analogue or optical input. Match the left and right output channels to your speakers. Each measurement plays left, then right.");
-        ui.add_space(16.);
-        ui.horizontal(|ui|{if ui.button("Load microphone calibration…").clicked(){if let Some(path)=rfd::FileDialog::new().add_filter("Calibration text",&["txt","cal"]).pick_file(){match std::fs::read_to_string(path).map_err(anyhow::Error::from).and_then(|t|dsp::import_calibration(&t)){Ok(c)=>{self.session.calibration=c;self.invalidate();self.status="Microphone calibration loaded for raw captures. Imported Dirac graphs retain their processing.".into();},Err(e)=>self.error=Some(e.to_string())}}}
+                design::caption(ui,"2 seconds of recording, no playback");
+            });
+            ui.horizontal_wrapped(|ui|{
+                field_label(ui,"Calibration");
+                if ui.button("Load file…").clicked(){if let Some(path)=rfd::FileDialog::new().add_filter("Calibration text",&["txt","cal"]).pick_file(){match std::fs::read_to_string(path).map_err(anyhow::Error::from).and_then(|t|dsp::import_calibration(&t)){Ok(c)=>{self.session.calibration=c;self.invalidate();self.status="Microphone calibration loaded for raw captures. Imported Dirac graphs retain their processing.".into();},Err(e)=>self.error=Some(e.to_string())}}}
 if !self.session.calibration.is_empty(){ui.label(format!("{} calibration points",self.session.calibration.len()));if ui.button("Remove").clicked(){self.session.calibration.clear();self.invalidate();}}});
-        ui.small("Without a calibration file, results show the microphone’s response as well as the room. Imported Dirac graphs retain their existing processing.");
+            egui::CollapsingHeader::new("Routing and calibration tips").show(ui, |ui|{
+                ui.label("Route the stereo output to the M10’s analogue or optical input. Check that left and right channels match your speakers. Each measurement plays left, then right.");
+                ui.label("Without a calibration file, results include the microphone response. Imported Dirac graphs keep their original processing.");
+            });
+        });
+        ui.add_space(6.);
+        design::card(ui).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal(|ui| {
+                design::section(
+                    ui,
+                    Symbol::Folder,
+                    "Dirac Live project",
+                    "Import saved measurements without changing the original project.",
+                );
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui.button("Import measurements…").clicked() {
+                        self.import_project();
+                    }
+                });
+            });
         });
     }
     fn draw_measure(&mut self, ui: &mut egui::Ui) {
-        design::intro(ui, "02 / MEASURE", "Map the sound around your sofa", "Keep the microphone still while each position measures left, then right. Move it only after both responses are saved.");
+        ui.horizontal_wrapped(|ui| {
+            ui.label(RichText::new("Measure your room").heading().size(25.));
+            ui.add_space(7.);
+            let previous = self.route;
+            for (route, name) in [
+                (CaptureRoute::Mac, "Mac output"),
+                (CaptureRoute::Network, "M10 network · experimental"),
+                (CaptureRoute::Wav, "WAV files"),
+            ] {
+                ui.selectable_value(&mut self.route, route, name);
+            }
+            if self.route != previous {
+                self.reset_playback();
+            }
+        });
+        design::caption(
+            ui,
+            if self.route == CaptureRoute::Wav {
+                "Select the microphone position, then import one speaker recording at a time."
+            } else {
+                "OpenWave measures left, then right. Keep the microphone still until both are recorded."
+            },
+        );
+        ui.add_space(4.);
         self.draw_position_guide(ui);
-        ui.add_space(16.);
-        ui.heading("Capture this position");
-        ui.label("Start with the amplifier volume low. Turn off existing correction and tone controls before measuring.");
-        ui.add_space(12.);
+        ui.add_space(6.);
+        design::card(ui).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            match self.route {
+                CaptureRoute::Wav => self.draw_wav_import(ui),
+                CaptureRoute::Mac | CaptureRoute::Network => {
+                    if self.route == CaptureRoute::Network && self.native.is_none() {
+                        ui.label(
+                            "In Set up, find your M10 and choose Read amplifier capabilities.",
+                        );
+                        return;
+                    }
+                    if self.input.is_empty()
+                        || (self.route == CaptureRoute::Mac && self.output.is_empty())
+                    {
+                        ui.label("Choose a microphone and any required playback output in Set up.");
+                        return;
+                    }
+                    if self.route == CaptureRoute::Network {
+                        design::caption(
+                            ui,
+                            format!("{} · input {}", self.input, self.input_channel + 1),
+                        );
+                        ui.label(
+                            "Start at low volume with existing correction and tone controls off.",
+                        );
+                        self.draw_network_measurement(ui);
+                    } else {
+                        self.draw_mac_capture(ui);
+                    }
+                }
+            }
+        });
+        ui.add_space(4.);
+        ui.collapsing("Listening area settings and microphone tips",|ui| {
+
+                ui.horizontal_wrapped(|ui| {
+                    ui.label("Listening width");
+                    ui.add(egui::DragValue::new(&mut self.session.listening_area.width_cm).range(100. ..=400.).suffix(" cm"));
+                    ui.label("Front / back offset");
+                    ui.add(egui::DragValue::new(&mut self.session.listening_area.depth_cm).range(30. ..=100.).suffix(" cm"));
+                    ui.label("High / low offset");
+                    ui.add(egui::DragValue::new(&mut self.session.listening_area.height_cm).range(15. ..=60.).suffix(" cm"));
+                });
+                ui.small("Width is the spread of the outer microphone points. Offsets are measured from point 1. These dimensions are a placement guide, not a record of the exact microphone coordinates.");
+            ui.label("Use a stand. Keep the microphone clear of cushions, walls and the sofa back. Include space just outside the sofa where practical. Point an omnidirectional microphone upward with its matching 90° calibration file, following the microphone maker’s instructions. Keep the room quiet during each sweep.");
+        });
+        if !self.session.measurements.is_empty() {
+            ui.add_space(6.);
+            design::card(ui).show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                self.measurement_list(ui);
+            });
+        }
+    }
+    fn draw_sweep_settings(&mut self, ui: &mut egui::Ui) {
         ui.horizontal(|ui| {
-            ui.label("Sweep duration");
-            ui.add(
-                egui::DragValue::new(&mut self.seconds)
-                    .range(2. ..=30.)
-                    .suffix(" s"),
-            );
+            if self.route==CaptureRoute::Mac {
+                ui.label("Sweep duration");
+                if ui.add(egui::DragValue::new(&mut self.seconds).range(2. ..=30.).suffix(" s")).changed(){self.play_ack=false;}
+            }
             ui.label("Sample rate");
             egui::ComboBox::from_id_salt("rate")
                 .selected_text(self.session.sample_rate.to_string())
                 .show_ui(ui, |ui| {
                     for rate in [44100, 48000, 96000] {
+                        if self.session.low_hz>=rate as f64*0.45 {continue;}
                         if ui
                             .selectable_value(&mut self.session.sample_rate, rate, rate.to_string())
                             .changed()
                         {
+                            if self.session.high_hz>rate as f64*0.45 {
+                                self.session.high_hz=rate as f64*0.45;
+                                self.status=format!("Upper correction limit adjusted to {:.0} Hz for the new sample rate.",self.session.high_hz);
+                            }
+                            self.play_ack = false;
                             self.invalidate();
                         }
                     }
                 });
         });
-        ui.horizontal(|ui| {
-            physical_channel(ui, "Left output channel", &mut self.output_channels[0]);
-            physical_channel(ui, "Right output channel", &mut self.output_channels[1]);
-            physical_channel(ui, "Microphone channel", &mut self.input_channel);
+    }
+    fn draw_mac_capture(&mut self, ui: &mut egui::Ui) {
+        ui.horizontal_wrapped(|ui| {
+            design::caption(
+                ui,
+                format!(
+                    "{} (input {})  →  {} (outputs {}, {})",
+                    self.input,
+                    self.input_channel + 1,
+                    self.output,
+                    self.output_channels[0] + 1,
+                    self.output_channels[1] + 1
+                ),
+            );
         });
-        ui.label(format!(
-            "Input: {} (channel {})",
-            if self.input.is_empty() {
-                "Select a microphone"
-            } else {
-                &self.input
-            },
-            self.input_channel + 1
-        ));
-        ui.label(format!(
-            "Output: {} (left channel {}, right channel {})",
-            if self.output.is_empty() {
-                "Select an output"
-            } else {
-                &self.output
-            },
-            self.output_channels[0] + 1,
-            self.output_channels[1] + 1
-        ));
-        egui::CollapsingHeader::new("Network measurement · experimental")
-            .show(ui, |ui| self.draw_network_measurement(ui));
-        ui.add_space(12.);
-        ui.heading("Measurement through a connected Mac output");
-        ui.checkbox(
-            &mut self.play_ack,
-            "My selected output feeds the M10, and its volume is set low",
-        );
-        if ui
-            .add_enabled(
-                self.play_ack && !self.input.is_empty() && !self.output.is_empty(),
-                egui::Button::new(
-                    RichText::new(format!(
-                        "Measure point {} · both speakers",
-                        self.placement.number()
-                    ))
-                    .color(Color32::WHITE),
-                )
-                .fill(design::BLUE),
-            )
-            .clicked()
+        if self
+            .outputs
+            .iter()
+            .find(|d| d.name == self.output)
+            .is_none_or(|d| {
+                self.output_channels
+                    .iter()
+                    .any(|ch| *ch >= d.channels as usize)
+            })
         {
+            ui.colored_label(
+                ui.visuals().warn_fg_color,
+                "Select a stereo output and check channel routing in Set up.",
+            );
+            return;
+        }
+        if self.output_channels[0] == self.output_channels[1] {
+            ui.colored_label(
+                ui.visuals().warn_fg_color,
+                "Choose different left and right output channels in Set up.",
+            );
+            return;
+        }
+        ui.label("Turn off existing correction and tone controls before measuring.");
+        let start = ui
+            .horizontal_wrapped(|ui| {
+                ui.checkbox(
+                    &mut self.play_ack,
+                    "This output feeds my amplifier and the volume is low",
+                );
+                design::primary(
+                    ui,
+                    &format!("Measure point {}", self.placement.number()),
+                    self.play_ack,
+                )
+                .clicked()
+            })
+            .inner;
+        egui::CollapsingHeader::new(format!(
+            "Sweep settings · {:.1} s · {} Hz",
+            self.seconds, self.session.sample_rate
+        ))
+        .id_salt("sweep")
+        .show(ui, |ui| self.draw_sweep_settings(ui));
+        if start {
             let input = self.input.clone();
             let output = self.output.clone();
             let ic = self.input_channel;
@@ -689,29 +1016,27 @@ if !self.session.calibration.is_empty(){ui.label(format!("{} calibration points"
                 },
             );
         }
-        ui.add_space(12.);
+    }
+    fn draw_wav_import(&mut self, ui: &mut egui::Ui) {
+        ui.horizontal_wrapped(|ui| {
+            ui.heading(format!("Import at point {}", self.placement.number()));
+            ui.label("Recorded speaker");
+            speaker_selector(
+                ui,
+                &mut self.wav_channel,
+                self.session
+                    .measurements
+                    .iter()
+                    .map(|m| m.channel)
+                    .max()
+                    .unwrap_or(1)
+                    .max(1),
+            );
+        });
+        design::caption(ui,"Choose the original sweep, then the full recording including the decay. Both files must match the session rate.");
+        self.draw_sweep_settings(ui);
         ui.horizontal(|ui| {
-            if ui.button("Save reference sweep…").clicked() {
-                if let Some(path) = rfd::FileDialog::new()
-                    .set_file_name("sweep.wav")
-                    .save_file()
-                {
-                    let rate = self.session.sample_rate;
-                    let seconds = self.seconds;
-                    self.start("Saving reference sweep…", move || {
-                        let x = dsp::sweep(&dsp::SweepConfig {
-                            sample_rate: rate,
-                            seconds,
-                            start_hz: 20.,
-                            end_hz: 20000_f64.min(rate as f64 * 0.45),
-                            level_db: -30.,
-                        })?;
-                        audio::write_wav(&path, &x, rate)?;
-                        Ok(Done::Message(format!("Saved {}", path.display())))
-                    });
-                }
-            }
-            if ui.button("Analyze WAV for reviewed speaker…").clicked() {
+            if ui.button("Analyze recording…").clicked() {
                 if let Some(reference) = rfd::FileDialog::new()
                     .set_title("Select original reference sweep WAV")
                     .add_filter("WAV", &["wav"])
@@ -723,7 +1048,7 @@ if !self.session.calibration.is_empty(){ui.label(format!("{} calibration points"
                         .pick_file()
                     {
                         let rate = self.session.sample_rate;
-                        let ch = self.channel;
+                        let ch = self.wav_channel;
                         let placement = self.placement;
                         let pos = self
                             .session
@@ -758,13 +1083,44 @@ if !self.session.calibration.is_empty(){ui.label(format!("{} calibration points"
                 }
             }
         });
-        ui.small("Keep the complete sweep and decay tail. Separate recording/playback clocks can affect results; timing and mixed-phase correction are not estimated.");
-        ui.add_space(16.);
-        self.measurement_list(ui);
+        ui.collapsing("Create a reference sweep", |ui| {
+            ui.horizontal(|ui| {
+                ui.label("Sweep duration");
+                ui.add(
+                    egui::DragValue::new(&mut self.seconds)
+                        .range(2. ..=30.)
+                        .suffix(" s"),
+                );
+                if ui.button("Save reference sweep…").clicked() {
+                    if let Some(path) = rfd::FileDialog::new()
+                        .set_file_name("sweep.wav")
+                        .save_file()
+                    {
+                        let rate = self.session.sample_rate;
+                        let seconds = self.seconds;
+                        self.start("Saving reference sweep…", move || {
+                            let x = dsp::sweep(&dsp::SweepConfig {
+                                sample_rate: rate,
+                                seconds,
+                                start_hz: 20.,
+                                end_hz: 20000_f64.min(rate as f64 * 0.45),
+                                level_db: -30.,
+                            })?;
+                            audio::write_wav(&path, &x, rate)?;
+                            Ok(Done::Message(format!("Saved {}", path.display())))
+                        });
+                    }
+                }
+            });
+        });
+        design::caption(
+            ui,
+            "Separate recording and playback clocks may affect the result.",
+        );
     }
     fn draw_network_measurement(&mut self, ui: &mut egui::Ui) {
         let Some(native) = self.native.as_ref() else {
-            ui.label("For measurement over Wi-Fi or Ethernet, read amplifier capabilities in Connect first.");
+            ui.label("For measurement over Wi-Fi or Ethernet, read amplifier capabilities in Set up first.");
             return;
         };
         let p = match nad_stimulus::plan(native, 0).and_then(|p| {
@@ -786,11 +1142,15 @@ if !self.session.calibration.is_empty(){ui.label(format!("{} calibration points"
             .find(|d| d.name == self.input)
             .map(|d| d.sample_rate);
         design::card(ui).show(ui, |ui| {
-            ui.heading("Measurement over your network · experimental");
-            ui.label(format!("The M10 plays left, then right, {:.1} seconds per speaker, while this Mac records. Keep the microphone still until both responses are saved. No audio cable from the Mac is needed.",p.sequence_seconds));
+            ui.set_width(ui.available_width());
+            ui.label(format!("M10 at {address} · {:.1} seconds per speaker. This Mac records the microphone.",p.sequence_seconds));
             ui.label("Playback and amplifier-state restoration still need a live validation test. Keep other calibration apps closed. Raw audio is saved locally so the result can be checked.");
+            if !mic_rate.is_some_and(|r|(8000..=192000).contains(&r)) {
+                ui.label("Choose a microphone with a supported sample rate in Set up.");
+                return;
+            }
             ui.checkbox(&mut self.network_ack,"My speakers are ready and the M10 volume is set low");
-            if ui.add_enabled(self.network_ack && mic_rate.is_some_and(|r|(8000..=192000).contains(&r)),egui::Button::new("Measure both speakers over the network…")).clicked() {
+            if ui.add_enabled(self.network_ack,egui::Button::new("Choose recording folder and measure…")).clicked() {
                 if let Some(folder) = rfd::FileDialog::new().set_title("Choose a folder for both microphone recordings").pick_folder() {
                     let input=self.input.clone();let mic=self.input_channel;let placement=self.placement;
                     let rate=mic_rate.unwrap();
@@ -819,7 +1179,7 @@ if !self.session.calibration.is_empty(){ui.label(format!("{} calibration points"
                     });
                 }
             }
-            ui.small("New network measurements start excluded from curve averaging until you review them.");
+            ui.small("Review new network responses below and check the ones to include in the average.");
         });
     }
     fn select_next_placement(&mut self) {
@@ -836,16 +1196,15 @@ if !self.session.calibration.is_empty(){ui.label(format!("{} calibration points"
     fn draw_position_guide(&mut self, ui: &mut egui::Ui) {
         design::card(ui).show(ui, |ui| {
             ui.set_width(ui.available_width());
-            let states: Vec<_> = self.session.measurements.iter().filter(|m| m.channel == self.channel).filter_map(|m| m.placement.map(|p| (p, m.included))).collect();
-            let complete = Placement::ALL.iter().filter(|p| measurement::position_complete(&self.session.measurements, **p)).count();
+            let states = Placement::ALL.map(|p| measurement::position_state(&self.session.measurements,p));
+            let complete = states.iter().filter(|s|s.complete()).count();
             ui.horizontal_wrapped(|ui| {
-                ui.label(RichText::new("Your listening area").size(18.).strong());
-                ui.label("Review speaker");
-                speaker_selector(ui, &mut self.channel, self.session.measurements.iter().map(|m| m.channel).max().unwrap_or(1).max(1));
-                ui.label(format!("{complete} / 13 positions captured for both speakers"));
-            });
-            ui.small("Live measurements capture both speakers. Review a speaker’s saved responses here; WAV imports are assigned to the reviewed speaker.");
-            ui.horizontal(|ui| {
+                ui.heading("Listening area");
+                design::caption(ui,format!("{complete} of 13 positions recorded"));
+                if complete>0 {
+                    ui.add(egui::ProgressBar::new(complete as f32/13.).desired_width(110.).desired_height(5.));
+                }
+                ui.add_space(8.);
                 let changed = ui.selectable_value(&mut self.high_plane, true, "High positions").changed()
                     | ui.selectable_value(&mut self.high_plane, false, "Low positions").changed();
                 if changed && self.placement != Placement::Main {
@@ -855,8 +1214,15 @@ if !self.session.calibration.is_empty(){ui.label(format!("{} calibration points"
                         px == x && py == y && (z > 0.) == self.high_plane && z != 0.
                     }).unwrap();
                 }
-                ui.label(RichText::new("Blue: selected  ·  Green: included  ·  Amber: review").small().color(design::secondary(ui)));
             });
+            if states.iter().any(|s|*s!=PositionState::Empty) {
+                ui.horizontal(|ui|{
+                design::key(ui,design::BLUE,"Selected");
+                if states.contains(&PositionState::Included) {design::key(ui,design::GREEN,"Included");}
+                if states.contains(&PositionState::Review) {design::key(ui,ui.visuals().warn_fg_color,"Review");}
+                if states.iter().any(|s| matches!(s,PositionState::LeftOnly|PositionState::RightOnly)) {design::key(ui,design::PARTIAL,"Incomplete");}
+            });
+            }
             ui.columns(2, |cols| {
                 design::sofa_map(&mut cols[0], &mut self.placement, self.high_plane, &states);
                 design::elevation(&mut cols[1], self.placement, self.session.listening_area.height_cm, self.session.listening_area.depth_cm);
@@ -868,39 +1234,48 @@ if !self.session.calibration.is_empty(){ui.label(format!("{} calibration points"
                         if ui.selectable_value(&mut self.placement, p, format!("{} · {}", p.number(), p.label())).changed() && p != Placement::Main { self.high_plane = p.axes()[2] > 0.; }
                     }
                 });
-                if ui.button("Next incomplete position").clicked() { self.select_next_placement(); }
+                if let Some(next)=Placement::ALL.into_iter().find(|p|!states[p.number()-1].complete()) {
+                    if next!=self.placement && ui.button(format!("Go to point {}",next.number())).clicked(){self.select_next_placement();}
+                }
             });
             let [x, y, z] = self.session.listening_area.offsets(self.placement);
             if self.placement == Placement::Main {
-                ui.label("Place the microphone at seated ear level in your main listening position. Measure this point first.");
+                ui.label("Place the microphone at seated ear level.");
             } else {
-                let horizontal = if x == 0. { "centred on your main seat".into() } else { format!("{:.0} cm to your {}", x.abs(), if x < 0. { "left" } else { "right" }) };
-                ui.label(format!("Move {horizontal}, {:.0} cm {}, and {:.0} cm {} seated ear level.", y.abs(), if y < 0. { "toward the speakers" } else { "away from the speakers" }, z.abs(), if z > 0. { "above" } else { "below" }));
+                let horizontal = if x == 0. { "centred".into() } else { format!("{:.0} cm to your {}", x.abs(), if x < 0. { "left" } else { "right" }) };
+                ui.label(format!("Relative to your main seat · {horizontal} · {:.0} cm {} · {:.0} cm {} ear level", y.abs(), if y < 0. { "toward the speakers" } else { "away from the speakers" }, z.abs(), if z > 0. { "above" } else { "below" }));
             }
-            if states.iter().any(|(p,_)| *p == self.placement) {
-                ui.label(RichText::new("This point already has a take. Another capture keeps both; exclude an unwanted take below.").small().color(ui.visuals().warn_fg_color));
+            match states[self.placement.number()-1] {
+                PositionState::Empty => (),
+                PositionState::Included => design::caption(ui,"Both speakers included. Recording again keeps the previous takes."),
+                PositionState::Review => design::caption(ui,"Both speakers recorded. Review excluded responses below before using them."),
+                partial => {
+                    let missing=if partial==PositionState::LeftOnly {"Right"} else {"Left"};
+                    design::caption(ui,format!("{missing} response missing. A live retry records both speakers and keeps existing takes."));
+                }
             }
-            egui::CollapsingHeader::new("Adjust the guide to your sofa").show(ui, |ui| {
-                ui.horizontal_wrapped(|ui| {
-                    ui.label("Listening width");
-                    ui.add(egui::DragValue::new(&mut self.session.listening_area.width_cm).range(100. ..=400.).suffix(" cm"));
-                    ui.label("Front / back offset");
-                    ui.add(egui::DragValue::new(&mut self.session.listening_area.depth_cm).range(30. ..=100.).suffix(" cm"));
-                    ui.label("High / low offset");
-                    ui.add(egui::DragValue::new(&mut self.session.listening_area.height_cm).range(15. ..=60.).suffix(" cm"));
-                });
-                ui.small("Width is the spread of the outer microphone points. Offsets are measured from point 1. These dimensions are a placement guide, not a record of the exact microphone coordinates.");
-            });
         });
-        ui.add_space(10.);
-        design::note(ui, "A few tips before you measure", "Use a stand; keep the microphone clear of cushions, walls and the sofa back. Include space just outside the sofa where practical. Point an omnidirectional microphone upward with its matching 90° calibration file, following the microphone maker’s instructions. Keep the room quiet during each sweep.");
     }
     fn measurement_list(&mut self, ui: &mut egui::Ui) {
+        if std::mem::take(&mut self.jump_to_responses) {
+            ui.scroll_to_cursor(Some(egui::Align::Min));
+        }
         ui.heading(format!(
-            "{} saved responses",
+            "Review responses · {}",
             self.session.measurements.len()
         ));
-        ui.small("Checked takes contribute to the curve. Assign known sofa positions to imported takes; their original point numbers do not identify a location.");
+        design::caption(
+            ui,
+            "Checked responses contribute to each speaker’s average.",
+        );
+        if self
+            .session
+            .measurements
+            .iter()
+            .any(|m| m.placement.is_none())
+        {
+            design::caption(ui, "Assign imported responses only to positions you know.");
+        }
         let mut delete = None;
         let mut changed = false;
         egui::ScrollArea::vertical()
@@ -921,9 +1296,10 @@ if !self.session.calibration.is_empty(){ui.label(format!("{} calibration points"
                                 .changed();
                             egui::ComboBox::from_id_salt("placement")
                                 .width(230.)
-                                .selected_text(
-                                    m.placement.map_or("Assign a position…", Placement::label),
-                                )
+                                .selected_text(m.placement.map_or_else(
+                                    || "Assign a position…".into(),
+                                    |p| format!("{} · {}", p.number(), p.label()),
+                                ))
                                 .show_ui(ui, |ui| {
                                     ui.selectable_value(&mut m.placement, None, "Unassigned");
                                     for p in Placement::ALL {
@@ -963,52 +1339,61 @@ if !self.session.calibration.is_empty(){ui.label(format!("{} calibration points"
             self.invalidate();
         }
     }
+    fn included_channels(&self) -> BTreeSet<usize> {
+        self.session
+            .measurements
+            .iter()
+            .filter(|m| m.included)
+            .map(|m| m.channel)
+            .collect()
+    }
+
     fn draw_curve(&mut self, ui: &mut egui::Ui) {
         design::intro(
             ui,
-            "03 / SHAPE",
-            "Find the sound you like",
-            "Choose a starting point, preview the target, then make it your own.",
+            "Shape sound",
+            "One target applies to all speakers. Each speaker keeps its own measured response.",
         );
         self.draw_presets(ui);
-        ui.add_space(16.);
-        ui.horizontal(|ui| {
-            ui.heading("Your measured sound & target");
-            speaker_selector(
-                ui,
-                &mut self.channel,
-                self.session
-                    .measurements
-                    .iter()
-                    .map(|m| m.channel)
-                    .max()
-                    .unwrap_or(1),
-            );
-        });
-        ui.small("Grey: measured sound. Blue: target. Vertical lines: correction limits.");
-        let average = if let Some(p) = self.averages.get(&self.channel) {
-            Ok(p.clone())
-        } else {
-            let r = self.session.average(self.channel);
-            if let Ok(p) = &r {
-                self.averages.insert(self.channel, p.clone());
-            }
-            r
-        };
-        if let Err(e) = &average {
-            design::note(
-                ui,
-                "Add measurements to see your room response",
-                &e.to_string(),
-            );
-            ui.horizontal(|ui| {
-                if ui.button("Import a Dirac Live project…").clicked() {
-                    self.import_project();
-                }
-                if ui.button("Go to measurement guide").clicked() {
-                    self.tab = 1;
+        ui.add_space(6.);
+        let channels = self.included_channels();
+        if channels.is_empty() {
+            ui.horizontal_wrapped(|ui| {
+                ui.heading("Target curve");
+                if self.session.measurements.is_empty() {
+                    design::caption(ui, "You can edit and export a target before measuring.");
+                    if ui.button("Import measurements…").clicked() {
+                        self.import_project();
+                    }
+                } else {
+                    design::caption(ui, "All responses are excluded.");
+                    if ui.button("Review responses").clicked() {
+                        self.jump_to_responses = true;
+                        self.tab = 1;
+                    }
                 }
             });
+        } else {
+            ui.horizontal_wrapped(|ui| {
+                ui.heading("Frequency response");
+                design::caption(ui, "Select a line in the legend to hide or show it.");
+            });
+            self.averages.retain(|ch, _| channels.contains(ch));
+            for ch in channels {
+                if let std::collections::btree_map::Entry::Vacant(entry) = self.averages.entry(ch) {
+                    match self.session.average(ch) {
+                        Ok(points) => {
+                            entry.insert(points);
+                        }
+                        Err(error) => {
+                            ui.colored_label(
+                                ui.visuals().warn_fg_color,
+                                format!("{} · {error}", speaker_name(ch)),
+                            );
+                        }
+                    }
+                }
+            }
         }
         let target =
             PlotPoints::from_iter(self.session.target.iter().map(|p| [p.hz.log10(), p.db]));
@@ -1034,14 +1419,18 @@ if !self.session.calibration.is_empty(){ui.label(format!("{} calibration points"
             .label_formatter(|name, p| format!("{name}\n{:.0} Hz · {:.1} dB", 10f64.powf(p.x), p.y))
             .y_axis_label("Relative dB")
             .show(ui, |p| {
-                if let Ok(measured) = &average {
-                    p.line(
-                        Line::new(PlotPoints::from_iter(
-                            measured.iter().map(|x| [x.hz.log10(), x.db]),
-                        ))
-                        .name("Measured average")
-                        .color(Color32::from_rgb(140, 150, 170)),
-                    );
+                for (&channel, measured) in &self.averages {
+                    let mut line = Line::new(PlotPoints::from_iter(
+                        measured.iter().map(|x| [x.hz.log10(), x.db]),
+                    ))
+                    .name(speaker_name(channel))
+                    .width(1.5_f32);
+                    line = match channel {
+                        0 => line.color(Color32::from_rgb(14, 161, 146)),
+                        1 => line.color(Color32::from_rgb(170, 107, 211)),
+                        _ => line,
+                    };
+                    p.line(line);
                 }
                 p.line(
                     Line::new(target)
@@ -1086,6 +1475,8 @@ if !self.session.calibration.is_empty(){ui.label(format!("{} calibration points"
                         self.session.target.push(Point { hz, db });
                     }
                     self.session.target.sort_by(|a, b| a.hz.total_cmp(&b.hz));
+                    self.previous_target = None;
+                    self.preset_preview = None;
                     self.invalidate();
                 }
             }
@@ -1125,6 +1516,10 @@ if !self.session.calibration.is_empty(){ui.label(format!("{} calibration points"
                 .changed();
         });
         ui.small("Only the frequencies between the vertical lines are corrected. A bass target above zero may need boost; the boost limit can prevent reaching it.");
+        if changed {
+            self.invalidate();
+        }
+        let mut changed = false;
         egui::CollapsingHeader::new("Fine-tune target points & import a curve").show(ui, |ui| {
             ui.horizontal(|ui| {
                 egui::ScrollArea::vertical()
@@ -1195,16 +1590,13 @@ if !self.session.calibration.is_empty(){ui.label(format!("{} calibration points"
                             }
                         }
                     }
-                    if ui.button("Flat target").clicked() {
-                        self.session.target =
-                            vec![Point { hz: 20., db: 0. }, Point { hz: 20000., db: 0. }];
-                        changed = true;
-                    }
                 });
             });
         });
         if changed {
             self.session.target.sort_by(|a, b| a.hz.total_cmp(&b.hz));
+            self.previous_target = None;
+            self.preset_preview = None;
             self.invalidate();
         }
     }
@@ -1212,15 +1604,17 @@ if !self.session.calibration.is_empty(){ui.label(format!("{} calibration points"
         design::card(ui).show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.horizontal(|ui| {
-                ui.label(RichText::new("Choose a sound").size(18.).strong());
+                ui.heading("Sound presets");
                 let active = CurvePreset::ALL.into_iter().find(|p| p.matches(&self.session.target));
-                ui.small(format!("Current: {}", active.map_or("Custom curve", CurvePreset::name)));
+                design::caption(ui,format!("Current · {}", active.map_or("Custom curve", CurvePreset::name)));
             });
             let width = (ui.available_width() - ui.spacing().item_spacing.x * 4.) / 5.;
             ui.horizontal(|ui| {
                 for preset in CurvePreset::ALL {
-                    if design::preset_tile(ui, preset, self.preset_preview == Some(preset), width) {
-                        self.preset_preview = Some(preset);
+                    let active=preset.matches(&self.session.target);
+                    let selected=self.preset_preview.map_or(active, |preview|preview==preset);
+                    if design::preset_tile(ui, preset, selected, width) {
+                        self.preset_preview = (!active).then_some(preset);
                     }
                 }
             });
@@ -1237,7 +1631,7 @@ if !self.session.calibration.is_empty(){ui.label(format!("{} calibration points"
                     if ui.button("Cancel preview").clicked() { self.preset_preview = None; }
                 });
             } else {
-                ui.label("Select a card to preview it on the graph. Your current curve changes when you choose Use.");
+                design::caption(ui,"Select a preset to preview it on the graph before applying it.");
             }
             if self.previous_target.is_some() && ui.small_button("Undo last preset").clicked() {
                 self.session.target = self.previous_target.take().unwrap();
@@ -1247,66 +1641,343 @@ if !self.session.calibration.is_empty(){ui.label(format!("{} calibration points"
             }
             ui.separator();
             ui.horizontal_wrapped(|ui| {
-                ui.label(RichText::new("Correction range").strong());
-                if ui.selectable_label(self.session.high_hz <= 500., "Bass only · up to 500 Hz").clicked() {
-                    self.session.low_hz = 30.; self.session.high_hz = 500.; self.invalidate();
+                ui.label("Correction range");
+                let full = 20000_f64.min(self.session.sample_rate as f64 * 0.45);
+                let (low,high)=(self.session.low_hz,self.session.high_hz);
+                for (name,limit) in [("Bass only",500.),("Full range",full)] {
+                    let active=low==30. && high==limit;
+                    if ui.selectable_label(active,name).clicked() && !active {
+                        self.session.low_hz=30.;
+                        self.session.high_hz=limit;
+                        self.invalidate();
+                    }
                 }
-                if ui.selectable_label(self.session.high_hz > 500., "Full range").clicked() {
-                    self.session.low_hz = 30.; self.session.high_hz = 20000_f64.min(self.session.sample_rate as f64 * 0.45); self.invalidate();
-                }
+                let custom=low!=30. || (high!=500. && high!=full);
+                design::caption(ui,format!("{}{low:.0} – {high:.0} Hz", if custom {"Custom · "} else {""}));
             });
-            ui.small(if self.session.high_hz <= 500. { "Bass only keeps mids and treble unchanged. Choose Full range to apply treble changes too." } else { "Full range includes mids and treble. Use a calibrated microphone. M10 native export supports bass only." });
-            ui.small("About these presets").on_hover_text("These are OpenWave starting points, not Dirac’s auto target or guaranteed outcomes. The target is shared across speakers; each uses its own measured average. Choose by listening after export.");
         });
     }
     fn draw_export(&mut self, ui: &mut egui::Ui) {
-        design::intro(ui, "04 / EXPORT", "Bring your new curve to life", "Save a target for Dirac Live, or export an independent filter for a software convolver.");
-        ui.add_space(14.);
-        ui.label("You can also export a target curve for installed Dirac Live to calculate and transfer.");
-        ui.add_space(14.);
-        design::card(ui).show(ui,|ui|{ui.set_width(ui.available_width());ui.heading("Target curve → Dirac Live → M10");ui.label("1. Export the target curve below.");ui.label("2. Open your saved project in Dirac Live and load this target for each speaker group.");ui.label("3. Calculate, then export to a chosen M10 filter slot.");if design::primary(ui,"Export target curve…",true).clicked(){if let Some(path)=rfd::FileDialog::new().set_file_name("openroom-target.txt").save_file(){match dsp::export_target(&self.session.target,self.session.low_hz,self.session.high_hz).and_then(|t|{std::fs::write(&path,t)?;Ok(())}){Ok(())=>self.status=format!("Saved {}. Load it in Dirac Live to transfer.",path.display()),Err(e)=>self.error=Some(e.to_string())}}}
-if ui.button("Open installed Dirac Live").clicked(){self.start("Opening Dirac Live…",||{let s=std::process::Command::new("/usr/bin/open").args(["-a","DiracLive"]).status()?;anyhow::ensure!(s.success(),"Could not open Dirac Live");Ok(Done::Message("Dirac Live opened. Load your saved project and exported target.".into()))});}});
-        ui.add_space(15.);
-        design::card(ui).show(ui,|ui|{ui.set_width(ui.available_width());ui.heading("Independent FIR for a local convolver");ui.label("OpenWave’s own magnitude correction uses a linear-phase FIR. This WAV is for a software convolver; M10 filter slots do not accept it through a verified interface.");speaker_selector(ui,&mut self.channel,self.session.measurements.iter().map(|m|m.channel).max().unwrap_or(1));
-   if ui.button("Calculate FIR").clicked(){let s=self.session.clone();let channel=self.channel;self.start("Designing independent correction filter…",move||{s.validate()?;let measured=s.average(channel)?;Ok(Done::Filter(dsp::design_filter(&measured,&s.target,s.sample_rate,4097,s.low_hz,s.high_hz,s.max_boost_db)?))});}
-   if !self.filter.is_empty(){ui.label(format!("{} taps @ {} Hz · speaker {} · linear-phase delay {:.1} ms",self.filter.len(),self.session.sample_rate,self.filter_channel+1,(self.filter.len()-1)as f64/2./self.session.sample_rate as f64*1000.));if ui.button("Save FIR WAV…").clicked(){if let Some(path)=rfd::FileDialog::new().set_file_name(format!("speaker-{}-fir.wav",self.filter_channel+1)).save_file(){let f=self.filter.clone();let rate=self.session.sample_rate;self.start("Saving FIR…",move||{audio::write_wav(&path,&f,rate)?;Ok(Done::Message(format!("Saved {}",path.display())))});}}}
-  });
-        ui.add_space(16.);
-        ui.label(
-            RichText::new("Direct M10 filter upload remains unverified.")
-                .color(ui.visuals().warn_fg_color),
+        design::intro(
+            ui,
+            "Export",
+            "Prepare a stereo filter for the M10, save a Dirac Live target or export local FIR files.",
         );
-        ui.label("The independent transfer is experimental. Successful acknowledgements do not establish the applied frequency response.");
-        egui::CollapsingHeader::new("Experimental direct M10 transfer")
-            .show(ui, |ui| self.draw_native_package(ui));
+        if let Some(preview) = self.preset_preview {
+            design::note(
+                ui,
+                "Unapplied preview",
+                &format!(
+                    "{} is still a preview. Apply it in Shape sound or keep the current target.",
+                    preview.name()
+                ),
+            );
+            ui.horizontal(|ui| {
+                if ui.button("Return to Shape sound").clicked() {
+                    self.tab = 2;
+                }
+                if ui.button("Keep current target").clicked() {
+                    self.preset_preview = None;
+                }
+            });
+            return;
+        }
+        let target = CurvePreset::ALL
+            .into_iter()
+            .find(|p| p.matches(&self.session.target))
+            .map_or("Custom", CurvePreset::name);
+        let summary = format!(
+            "{target} · {:.0} – {:.0} Hz",
+            self.session.low_hz, self.session.high_hz
+        );
+        self.draw_native_package(ui);
+        ui.add_space(6.);
+        design::card(ui).show(ui,|ui|{
+            ui.set_width(ui.available_width());
+            ui.horizontal(|ui|design::section(ui,Symbol::Curve,"Dirac Live target",&summary));
+            ui.separator();
+            ui.label("Load the target for each speaker group in Dirac Live, then calculate and export to an M10 filter slot.");
+            ui.horizontal(|ui|{
+                if design::primary(ui,"Export target curve…",true).clicked(){if let Some(path)=rfd::FileDialog::new().set_file_name("openroom-target.txt").save_file(){match dsp::export_target(&self.session.target,self.session.low_hz,self.session.high_hz).and_then(|t|{std::fs::write(&path,t)?;Ok(())}){Ok(())=>self.status=format!("Saved {}. Load it in Dirac Live to transfer.",path.display()),Err(e)=>self.error=Some(e.to_string())}}}
+if ui.button("Open installed Dirac Live").clicked(){self.start("Opening Dirac Live…",||{let s=std::process::Command::new("/usr/bin/open").args(["-a","DiracLive"]).status()?;anyhow::ensure!(s.success(),"Could not open Dirac Live");Ok(Done::Message("Dirac Live opened. Load your saved project and exported target.".into()))});}});});
+        ui.add_space(6.);
+        design::card(ui).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal(|ui| {
+                design::section(
+                    ui,
+                    Symbol::Audio,
+                    "Local FIR filters",
+                    "Save a separate WAV for each speaker to use in a software convolver.",
+                )
+            });
+            ui.separator();
+            let channels = self.included_channels();
+            if channels.is_empty() {
+                if self.session.measurements.is_empty() {
+                    design::caption(ui, "A filter needs measured responses.");
+                    if ui.button("Measure your room").clicked() {
+                        self.tab = 1;
+                    }
+                } else {
+                    design::caption(ui, "All responses are excluded.");
+                    if ui.button("Review responses").clicked() {
+                        self.jump_to_responses = true;
+                        self.tab = 1;
+                    }
+                }
+            }
+            let pending: Vec<_> = channels
+                .iter()
+                .copied()
+                .filter(|ch| !self.filters.contains_key(ch))
+                .collect();
+            if !pending.is_empty() {
+                let label = match pending.as_slice() {
+                    [0, 1] => "Calculate both filters".into(),
+                    [only] => format!(
+                        "Calculate filter for {}",
+                        speaker_name(*only).to_lowercase()
+                    ),
+                    _ => format!("Calculate {} filters", pending.len()),
+                };
+                if ui.button(label).clicked() {
+                    let session = self.session.clone();
+                    self.start("Calculating filters…", move || {
+                        Self::calculate_filters(&session, pending)
+                    });
+                }
+            }
+            for channel in channels {
+                if self.filters.contains_key(&channel) {
+                    ui.push_id(channel, |ui| self.draw_fir_row(ui, channel));
+                }
+            }
+        });
     }
+
+    fn calculate_filters(session: &Session, channels: Vec<usize>) -> Result<Done> {
+        session.validate()?;
+        let mut filters = BTreeMap::new();
+        let mut errors = Vec::new();
+        for channel in channels {
+            match session.average(channel).and_then(|avg| {
+                dsp::design_filter(
+                    &avg,
+                    &session.target,
+                    session.sample_rate,
+                    4097,
+                    session.low_hz,
+                    session.high_hz,
+                    session.max_boost_db,
+                )
+            }) {
+                Ok(filter) => {
+                    filters.insert(channel, filter);
+                }
+                Err(error) => errors.push(format!("{} · {error}", speaker_name(channel))),
+            }
+        }
+        Ok(Done::Filters(filters, errors))
+    }
+
+    fn draw_fir_row(&mut self, ui: &mut egui::Ui, channel: usize) {
+        ui.horizontal_wrapped(|ui| {
+            field_label(ui, &speaker_name(channel));
+            if let Some(filter) = self.filters.get(&channel) {
+                let rate = self.session.sample_rate;
+                design::caption(
+                    ui,
+                    format!(
+                        "{} taps · {} Hz · {:.1} ms delay",
+                        filter.len(),
+                        rate,
+                        (filter.len() - 1) as f64 * 500. / rate as f64
+                    ),
+                );
+                if ui.button("Save FIR WAV…").clicked() {
+                    if let Some(path) = rfd::FileDialog::new()
+                        .set_file_name(format!("speaker-{}-fir.wav", channel + 1))
+                        .save_file()
+                    {
+                        let f = filter.clone();
+                        self.start("Saving FIR…", move || {
+                            audio::write_wav(&path, &f, rate)?;
+                            Ok(Done::Message(format!("Saved {}", path.display())))
+                        });
+                    }
+                }
+            }
+        });
+    }
+    fn draw_native_level(&mut self, ui: &mut egui::Ui) {
+        let old = self.session.native_trim_limit_db;
+        let mut limit = old;
+        ui.horizontal_wrapped(|ui| {
+            field_label(ui, "Playback level");
+            if ui
+                .selectable_label(limit.is_none(), "Full correction")
+                .clicked()
+            {
+                limit = None;
+            }
+            if ui
+                .selectable_label(limit.is_some(), "Level priority")
+                .clicked()
+            {
+                limit.get_or_insert(6.);
+            }
+            if let Some(db) = &mut limit {
+                ui.label("Max. attenuation");
+                ui.add(
+                    egui::DragValue::new(db)
+                        .speed(0.1)
+                        .range(3. ..=12.)
+                        .suffix(" dB"),
+                );
+            }
+        });
+        if limit != old {
+            self.session.native_trim_limit_db = limit;
+            self.native_package = None;
+            self.transfer_ack = false;
+        }
+        if limit.is_some() {
+            ui.small("A lower limit preserves more volume and can reduce EQ depth. Both speakers share peak protection.");
+        } else {
+            ui.small("Uses the full EQ curve and reduces playback level as needed to protect against peaks.");
+        }
+    }
+
+    fn draw_filter_name(&mut self, ui: &mut egui::Ui) -> bool {
+        let placeholder = self.session.default_filter_name();
+        let edited = ui
+            .horizontal_wrapped(|ui| {
+                field_label(ui, "Filter name");
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.session.native_filter_name)
+                        .id_salt("m10_filter_name")
+                        .hint_text(placeholder)
+                        .margin(egui::Margin::symmetric(9., 6.))
+                        .desired_width(320.),
+                )
+                .on_hover_text("Shown in BluOS. Clear this field to use the suggested name.")
+                .changed()
+            })
+            .inner;
+        if edited {
+            self.transfer_ack = false;
+            if self.native_package.take().is_some() {
+                self.status = "Filter name changed. Prepare the filter again to review it.".into();
+            }
+        }
+        let name = self.session.filter_name();
+        if let Err(e) = nad_transfer::validate_filter_name(name) {
+            ui.colored_label(ui.visuals().error_fg_color, e.to_string());
+            return false;
+        }
+        if self
+            .native
+            .as_ref()
+            .is_some_and(|d| d.slots.iter().any(|s| s.name == name))
+        {
+            ui.small("Another filter already uses this name. A distinct name will make them easier to tell apart in BluOS.");
+        }
+        true
+    }
+
     fn draw_native_package(&mut self, ui: &mut egui::Ui) {
         design::card(ui).show(ui, |ui| {
-            ui.heading("Independent amplifier filter · experimental");
-            ui.small("Native correction currently supports 20–500 Hz and up to 6 dB boost. Set those limits in Shape curve before preparing.");
-            ui.label("Prepare both speakers’ filters for the M10’s native format. Preparing and saving a preview sends nothing. Sending a filter is a separate experimental action; hardware acceptance and the applied sound still need validation.");
+            ui.set_width(ui.available_width());
+            let (low, high) = (self.session.low_hz, self.session.high_hz);
+            let mut manage=false;
+            ui.horizontal_wrapped(|ui| {
+                design::section(ui, Symbol::Audio, "Direct M10 transfer", "Experimental");
+                if self.native_endpoint.is_some() {
+                    manage=ui.button("Manage Dirac filters…").clicked();
+                }
+            });
+            if manage {
+                if let Some((address,port))=self.native_endpoint.clone(){
+                    self.tab=0;
+                    self.read_player(address,port);
+                    return;
+                }
+            }
+            ui.separator();
+            let included=self.included_channels();
+            if !included.contains(&0) || !included.contains(&1) {
+                ui.label("Include a measurement for each speaker in Measure before preparing a stereo filter.");
+                return;
+            }
+            if let Err(e) = native_dsp::validate_range(low, high, self.session.max_boost_db) {
+                ui.label(e.to_string());
+                if ui.button("Edit correction settings").clicked() { self.tab = 2; }
+                return;
+            }
+            let limit32 = native_dsp::upper_limit(high, 32000);
+            if high > limit32 {
+                ui.label(format!("{low:.0}–{high:.0} Hz at 44.1 and 48 kHz · {low:.0}–{limit32:.0} Hz at 32 kHz"));
+            } else {
+                ui.label(format!("{low:.0}–{high:.0} Hz at 32, 44.1 and 48 kHz"));
+            }
+            if high > 500. {
+                ui.small("The filter smooths the measured response over 1/6 octave in the mids and treble.");
+            }
+            self.draw_native_level(ui);
+            let name_valid=self.draw_filter_name(ui);
             if let Some(metadata)=self.native.clone() {
+                let mut empty=metadata.slots.iter().filter(|s|s.index<nad_filters::USER_SLOTS && s.name.is_empty() && s.filter_type_name.is_empty()).map(|s|s.index);
+                let Some(first)=empty.next() else {
+                    ui.label("No empty slots. Choose Manage Dirac filters to review saved filters.");
+                    return;
+                };
+                if !metadata.slots.iter().any(|s|s.index==self.native_slot && s.name.is_empty() && s.filter_type_name.is_empty() && s.index<nad_filters::USER_SLOTS){
+                    self.native_slot=first;
+                    self.native_package=None;
+                    self.transfer_ack=false;
+                }
+                if let Some((address,_))=&self.native_endpoint {ui.label(format!("{} · {address}",metadata.model));}
+                ui.label("Preparing a preview sends nothing to your amplifier.");
+                if empty.next().is_none() {
+                    ui.label(format!("Empty slot candidate {first}"));
+                } else {
                 egui::ComboBox::from_id_salt("native_slot").selected_text(format!("Empty slot candidate {}",self.native_slot)).show_ui(ui,|ui| {
-                    for slot in metadata.slots.iter().filter(|s|[1,2].contains(&s.index) && s.name.is_empty()) {
+                    for slot in metadata.slots.iter().filter(|s|s.index<nad_filters::USER_SLOTS && s.name.is_empty() && s.filter_type_name.is_empty()) {
                         if ui.selectable_value(&mut self.native_slot,slot.index,format!("Empty slot candidate {}",slot.index)).changed() { self.native_package=None; self.transfer_ack=false; }
                     }
                 });
+                }
                 ui.small("The mapping between these candidates and NAD’s visible slot labels has not been verified.");
-                if ui.button("Prepare stereo amplifier filter").clicked() {
+                if ui.add_enabled(name_valid,egui::Button::new("Prepare stereo amplifier filter")).clicked() {
                     let s=self.session.clone();let slot=self.native_slot;
-                    self.start("Preparing stereo amplifier filters…",move || Ok(Done::Package(nad_transfer::prepare_session_package(&s,&metadata,slot,"OpenRoom")?)));
+                    self.transfer_ack=false;
+                    self.native_package=None;
+                    self.start("Preparing stereo amplifier filters…",move || Ok(Done::Package(nad_transfer::prepare_session_package(&s,&metadata,slot,s.filter_name())?)));
                 }
             } else {
-                ui.label("Read amplifier capabilities in Connect before preparing a filter.");
+                ui.horizontal_wrapped(|ui| {
+                    if ui.button("Go to Set up").clicked() { self.tab = 0; }
+                    design::caption(ui, "Select your M10 and choose Read amplifier capabilities.");
+                });
             }
             if let Some(package)=self.native_package.clone() {
-                ui.label(format!("Prepared for both speakers · {:.1} dB shared headroom",package.attenuation_db));
-                ui.label("The filter model passed its approximation checks. This does not establish that your room matches the target or that the M10 accepts this package.");
+                ui.label(format!("{} · {:.1} dB stereo attenuation",package.name,package.attenuation_db));
+                if let Some(report) = &package.level_report {
+                    let recovered = report.full_attenuation_db - package.attenuation_db;
+                    if recovered > 0. {
+                        ui.label(format!("{recovered:.1} dB less attenuation than full correction · {:.0}% EQ depth",100. * report.correction_strength));
+                        ui.small("EQ depth scales the requested changes in dB. Actual listening levels depend on the audio and amplifier.");
+                    } else {
+                        ui.label("Full correction fits within the level limit.");
+                    }
+                }
+                ui.label("Both speakers passed the offline filter checks at all three sample rates.");
                 for speaker in 0..2 {
                     let models=package.model_summaries.iter().filter(|m|m.speaker==speaker).collect::<Vec<_>>();
                     let fit=models.iter().map(|m|m.filter_approximation_error_db).fold(0.,f64::max);
                     let residual=models.iter().map(|m|m.room_target_residual_db).fold(0.,f64::max);
-                    ui.label(format!("Speaker {} · filter approximation {:.2} dB · modeled target gap up to {:.1} dB",speaker+1,fit,residual));
+                    ui.label(format!("{} · filter error {:.2} dB · predicted target gap up to {:.1} dB",speaker_name(speaker as usize),fit,residual));
                 }
                 ui.small("Gain limits and the correction boundaries can leave room-response dips unfilled. These values are predictions, not new speaker measurements.");
                 if ui.button("Save amplifier filter preview…").clicked() {
@@ -1316,14 +1987,14 @@ if ui.button("Open installed Dirac Live").clicked(){self.start("Opening Dirac Li
                     }
                 }
                 ui.separator();
-                ui.small("Transfer checks that the chosen candidate is still empty and leaves named slots untargeted. Slot mapping, firmware filter behavior and commit-induced activation are unverified. A failed transfer may leave a partial slot.");
-                ui.checkbox(&mut self.transfer_ack, "Test this filter in an empty slot; sending may select the new correction");
+                ui.colored_label(ui.visuals().warn_fg_color, "Lower the volume before sending. The M10 may activate the new filter or leave a partial slot. Playback level is unverified.");
+                ui.checkbox(&mut self.transfer_ack, format!("Allow one transfer of “{}” to the selected empty slot",package.name));
                 let destination = self.native_endpoint.clone();
                 if ui.add_enabled(self.transfer_ack && destination.is_some(),egui::Button::new("Send experimental filter to M10")).clicked() {
                     let (address,port)=destination.unwrap();
                     let session=self.session.clone();
                     let slot=package.slot;
-                    let name="OpenRoom".to_owned();
+                    let name=package.name.clone();
                     let cancel=self.cancel.clone();
                     self.transfer_ack=false;
                     self.start("Transferring the experimental M10 filter…",move || Ok(Done::Upload(nad_upload::upload_candidate(&address,port,&session,slot,&name,cancel)?)));
@@ -1343,15 +2014,127 @@ impl App {
         if self.job.is_some() {
             ctx.request_repaint_after(Duration::from_millis(100));
         }
+        if self.job.is_none() && !ctx.wants_keyboard_input() {
+            if ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::O)) {
+                self.open_session();
+            }
+            if ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::S)) {
+                self.save_session();
+            }
+        }
+        let busy = self.job.is_some();
+        if self.tab != 0 || busy {
+            self.pending_removal = None;
+        }
+        let v = ctx.style().visuals.clone();
+        let sidebar = if v.dark_mode {
+            Color32::from_rgb(37, 38, 43)
+        } else {
+            Color32::from_rgb(233, 235, 240)
+        };
+        egui::SidePanel::left("workflow")
+            .exact_width(214.)
+            .resizable(false)
+            .frame(egui::Frame::none().fill(sidebar).inner_margin(12.))
+            .show(ctx, |ui| {
+                ui.add_space(31.);
+                ui.horizontal(|ui| {
+                    let logo = self.logo.get_or_insert_with(|| {
+                        let data = eframe::icon_data::from_png_bytes(include_bytes!(
+                            "../assets/Sidebar.png"
+                        ))
+                        .unwrap();
+                        ctx.load_texture(
+                            "OpenWave",
+                            egui::ColorImage::from_rgba_unmultiplied(
+                                [data.width as usize, data.height as usize],
+                                &data.rgba,
+                            ),
+                            Default::default(),
+                        )
+                    });
+                    ui.image((logo.id(), egui::vec2(44., 44.)));
+                    ui.label(RichText::new("OpenWave").heading().size(19.));
+                });
+                ui.add_space(16.);
+                ui.horizontal(|ui| {
+                    ui.add_space(5.);
+                    design::caption(ui, "Session");
+                });
+                ui.spacing_mut().item_spacing.y = 3.;
+                for (i, (icon, name)) in [
+                    (Symbol::Setup, "Set up"),
+                    (Symbol::Mic, "Measure"),
+                    (Symbol::Curve, "Shape sound"),
+                    (Symbol::Export, "Export"),
+                ]
+                .into_iter()
+                .enumerate()
+                {
+                    if design::nav(ui, icon, name, self.tab == i) {
+                        self.tab = i;
+                    }
+                }
+                ui.add_space(20.);
+                ui.separator();
+                ui.add_space(9.);
+                for (label, value) in [
+                    ("Responses", self.session.measurements.len()),
+                    (
+                        "Included",
+                        self.session
+                            .measurements
+                            .iter()
+                            .filter(|m| m.included)
+                            .count(),
+                    ),
+                ] {
+                    ui.horizontal(|ui| {
+                        ui.add_space(5.);
+                        design::caption(ui, label);
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            ui.add_space(5.);
+                            ui.label(value.to_string());
+                        });
+                    });
+                }
+                ui.with_layout(egui::Layout::bottom_up(egui::Align::Min), |ui| {
+                    if design::nav(ui, Symbol::Help, "Guide & glossary", false) {
+                        self.show_help = true;
+                    }
+                });
+            });
+        let bar = egui::Frame::none()
+            .fill(v.panel_fill)
+            .inner_margin(egui::Margin::symmetric(22., 12.));
         egui::TopBottomPanel::top("header")
-            .frame(
-                egui::Frame::none()
-                    .fill(ctx.style().visuals.window_fill)
-                    .inner_margin(egui::Margin::symmetric(20., 12.)),
-            )
+            .frame(bar)
             .show(ctx, |ui| {
                 ui.horizontal(|ui| {
-                    ui.label(RichText::new(&self.session.name).strong());
+                    let size = egui::vec2(ui.available_width() - 330., 30.);
+                    let (rect, drag) = ui.allocate_exact_size(size, egui::Sense::click_and_drag());
+                    ui.allocate_new_ui(
+                        egui::UiBuilder::new()
+                            .max_rect(rect)
+                            .layout(egui::Layout::left_to_right(egui::Align::Center)),
+                        |ui| {
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(&self.session.name).heading().size(15.),
+                                )
+                                .truncate()
+                                .sense(egui::Sense::hover()),
+                            );
+                        },
+                    );
+                    if drag.drag_started() {
+                        ctx.send_viewport_cmd(egui::ViewportCommand::StartDrag);
+                    }
+                    if drag.double_clicked() {
+                        ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(
+                            !ctx.input(|i| i.viewport().maximized.unwrap_or(false)),
+                        ));
+                    }
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         ui.menu_button("Appearance", |ui| {
                             for (label, preference) in [
@@ -1359,130 +2142,154 @@ impl App {
                                 ("Light", egui::ThemePreference::Light),
                                 ("Dark", egui::ThemePreference::Dark),
                             ] {
-                                if ui.button(label).clicked() {
+                                if ui
+                                    .selectable_label(
+                                        ctx.options(|o| o.theme_preference) == preference,
+                                        label,
+                                    )
+                                    .clicked()
+                                {
                                     ctx.set_theme(preference);
                                     ui.close_menu();
                                 }
                             }
                         });
-                        ui.add_enabled_ui(self.job.is_none(), |ui| {
-                            if ui.button("Save session…").clicked() {
-                                self.save_session();
-                            }
-                            if ui.button("Open…").clicked() {
-                                self.open_session();
-                            }
-                        });
+                        if ui
+                            .add_enabled(!busy, egui::Button::new("Save…"))
+                            .on_hover_text("Save session  ⌘S")
+                            .clicked()
+                        {
+                            self.save_session();
+                        }
+                        if ui
+                            .add_enabled(!busy, egui::Button::new("Open…"))
+                            .on_hover_text("Open session  ⌘O")
+                            .clicked()
+                        {
+                            self.open_session();
+                        }
                     });
                 });
             });
-        egui::TopBottomPanel::bottom("status").show(ctx, |ui| {
-            ui.horizontal(|ui| {
-                if self.job.is_some() {
-                    ui.spinner();
-                }
-                ui.label(&self.status);
-                if self.job.is_some()
-                    && self.measuring_pair
-                    && !self.cancel.load(Ordering::Relaxed)
-                    && ui.button("Stop test").clicked()
-                {
-                    self.cancel.store(true, Ordering::Relaxed);
-                    self.status = "Stopping the measurement; keeping completed responses and restoring any amplifier changes…".into();
-                }
-                if self.job.is_some()
-                    && self.status == "Transferring the experimental M10 filter…"
-                    && ui.button("Cancel transfer").clicked()
-                {
-                    self.cancel.store(true, Ordering::Relaxed);
-                    self.status = "Cancelling transfer; a partial slot may remain…".into();
-                }
-            });
-            if let Some(e) = self.error.clone() {
-                ui.horizontal_wrapped(|ui| {
-                    ui.label(RichText::new(e).color(Color32::from_rgb(244, 146, 129)));
-                    if ui.small_button("Dismiss").clicked() {
-                        self.error = None;
-                    }
-                });
-            }
-        });
-        egui::SidePanel::left("workflow").exact_width(212.).resizable(false).frame(egui::Frame::none().fill(ctx.style().visuals.faint_bg_color).inner_margin(18.)).show(ctx, |ui| {
-            ui.add_space(12.);
-            ui.label(RichText::new("OpenWave").size(26.).strong());
-            ui.label(RichText::new("Shape your sound").small().color(design::secondary(ui)));
-            ui.add_space(28.);
-            ui.label(RichText::new("YOUR SESSION").small().color(design::secondary(ui)));
-            for (i, (name, detail)) in [("Set up", "System & microphone"), ("Measure", "Your sofa, in 3D"), ("Shape sound", "Curves & correction"), ("Export", "Use your new target")].into_iter().enumerate() {
-                let selected = self.tab == i;
-                let fill = if selected { design::BLUE } else { Color32::TRANSPARENT };
-                let color = if selected { Color32::WHITE } else { ui.visuals().text_color() };
-                if ui.add(egui::Button::new(RichText::new(format!("{:02}   {name}", i+1)).color(color).strong()).fill(fill).min_size(egui::vec2(176., 36.))).clicked() { self.tab = i; }
-                ui.label(RichText::new(detail).small().color(design::secondary(ui)));
-                ui.add_space(10.);
-            }
-            ui.add_space(18.);
-            ui.separator();
-            ui.small(format!("{} saved responses", self.session.measurements.len()));
-            ui.small(format!("{} included", self.session.measurements.iter().filter(|m| m.included).count()));
-            ui.add_space(12.);
-            if ui.button("Guide & glossary").clicked() { self.show_help = true; }
-            ui.hyperlink_to("Dirac placement guide ↗", "https://helpdesk.dirac.com/en/dirac-room-correction/In-what-order-should-I-measure-the-positions-cbe");
-        });
-        egui::CentralPanel::default()
-            .frame(
-                egui::Frame::none()
-                    .fill(ctx.style().visuals.panel_fill)
-                    .inner_margin(24.),
-            )
+        egui::TopBottomPanel::bottom("status")
+            .frame(bar)
             .show(ctx, |ui| {
-                egui::ScrollArea::vertical()
-                    .id_salt(("page", self.tab))
-                    .auto_shrink([false, false])
-                    .show(ui, |ui| {
-                        ui.add_enabled_ui(self.job.is_none(), |ui| match self.tab {
-                            0 => self.draw_devices(ui),
-                            1 => self.draw_measure(ui),
-                            2 => self.draw_curve(ui),
-                            _ => self.draw_export(ui),
-                        });
-                        ui.add_space(24.);
-                        ui.separator();
-                        ui.horizontal(|ui| {
-                            if self.tab > 0 && ui.button("← Back").clicked() {
-                                self.tab -= 1;
+                if let Some(e) = self.error.clone() {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.colored_label(ui.visuals().error_fg_color, e);
+                        if ui.small_button("Dismiss").clicked() {
+                            self.error = None;
+                        }
+                    });
+                }
+                ui.horizontal(|ui| {
+                    if busy {
+                        ui.spinner();
+                        if self.measuring_pair
+                            && !self.cancel.load(Ordering::Relaxed)
+                            && ui.button("Stop test").clicked()
+                        {
+                            self.cancel.store(true, Ordering::Relaxed);
+                            self.status = if self.route == CaptureRoute::Network {
+                                "Stopping the measurement and restoring amplifier settings…"
+                            } else {
+                                "Stopping measurement…"
                             }
-                            if self.tab < 3
+                            .into();
+                        }
+                        if self.status == "Transferring the experimental M10 filter…"
+                            && ui.button("Cancel transfer").clicked()
+                        {
+                            self.cancel.store(true, Ordering::Relaxed);
+                            self.status = "Cancelling transfer. A partial slot may remain…".into();
+                        }
+                    }
+                    let width = (ui.available_width() - if busy { 0. } else { 280. }).max(150.);
+                    ui.allocate_ui_with_layout(
+                        egui::vec2(width, 28.),
+                        egui::Layout::left_to_right(egui::Align::Center),
+                        |ui| {
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(&self.status)
+                                        .small()
+                                        .color(design::secondary(ui)),
+                                )
+                                .wrap(),
+                            );
+                        },
+                    );
+                    if !busy {
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            let tab = self.tab;
+                            if tab < 3
                                 && design::primary(
                                     ui,
                                     [
                                         "Continue to measurement",
-                                        "Continue to curves",
+                                        "Continue to Shape sound",
                                         "Continue to export",
-                                    ][self.tab],
-                                    self.job.is_none(),
+                                    ][tab],
+                                    true,
                                 )
                                 .clicked()
                             {
                                 self.tab += 1;
                             }
+                            if tab > 0 && ui.button("Back").clicked() {
+                                self.tab -= 1;
+                            }
                         });
+                    }
+                });
+            });
+        egui::CentralPanel::default()
+            .frame(egui::Frame::none().fill(v.panel_fill))
+            .show(ctx, |ui| {
+                egui::ScrollArea::vertical()
+                    .id_salt(("page", self.tab))
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        let margin = ((ui.available_width() - 940.) / 2.).max(26.);
+                        egui::Frame::none()
+                            .inner_margin(egui::Margin::symmetric(margin, 20.))
+                            .show(ui, |ui| {
+                                ui.set_width(ui.available_width());
+                                ui.add_enabled_ui(!busy, |ui| match self.tab {
+                                    0 => self.draw_devices(ui),
+                                    1 => self.draw_measure(ui),
+                                    2 => self.draw_curve(ui),
+                                    _ => self.draw_export(ui),
+                                });
+                            });
                     });
             });
         egui::Window::new("Guide & glossary").open(&mut self.show_help).default_width(510.).max_height(ctx.screen_rect().height() - 130.).vscroll(true).resizable(false).show(ctx, |ui| {
             ui.heading("Four steps to shape your sound");
             ui.label("1. Set up your microphone and signal route, or import an existing Dirac Live project.");
-            ui.label("2. Measure point 1 at your main seat. Each action captures left, then right. Move to the surrounding high and low sofa positions only after both responses are saved.");
-            ui.label("3. Preview a sound preset and apply it. Start with bass-only correction; review the boost limit.");
-            ui.label("4. Export the target to Dirac Live, or calculate a FIR for a software convolver.");
+            ui.label("2. Start at your main seat. Live measurement records both speakers in order. For WAV files, assign each recording to its speaker and position.");
+            ui.label("3. In Shape sound, compare the speaker curves against the shared target. Apply your preferred preset and check the correction limits.");
+            ui.label("4. Export the shared target for Dirac Live or calculate an individual FIR for each measured speaker.");
             ui.separator();
             for (term, meaning) in [("Target curve", "The frequency balance you want. It is a goal, not a measurement of the corrected room."), ("Hz · frequency", "Low frequencies are bass. Higher frequencies are mids and treble."), ("dB · relative level", "A higher value asks for more sound at that frequency. These graphs do not show calibrated loudness."), ("Correction range", "The part of the frequency spectrum the filter is allowed to change."), ("Maximum boost", "How much the filter can raise a weak frequency. A limit can keep deep dips below the target."), ("Included take", "A saved measurement used in the average. Excluded takes stay saved for review."), ("FIR / convolver", "A filter file and the software that applies it during playback.")] {
                 ui.label(RichText::new(term).strong()); ui.label(meaning);
             }
+            ui.hyperlink_to("Dirac placement guide ↗", "https://helpdesk.dirac.com/en/dirac-room-correction/In-what-order-should-I-measure-the-positions-cbe");
             ui.hyperlink_to("Dirac Live manual ↗", "https://helpdesk.dirac.com/en/dirac-live/Dirac-Live-User-Manual-1eb2");
         });
     }
 }
+fn field_label(ui: &mut egui::Ui, text: &str) {
+    ui.allocate_ui_with_layout(
+        egui::vec2(134., 28.),
+        egui::Layout::left_to_right(egui::Align::Center),
+        |ui| {
+            ui.set_min_width(134.);
+            ui.label(text);
+        },
+    );
+}
+
 fn selector(
     ui: &mut egui::Ui,
     label: &str,
@@ -1491,14 +2298,15 @@ fn selector(
     devices: &[audio::AudioInput],
 ) {
     ui.horizontal(|ui| {
-        ui.label(label);
+        field_label(ui, label);
         egui::ComboBox::from_id_salt(id)
             .selected_text(if value.is_empty() {
                 "No device selected"
             } else {
                 value.as_str()
             })
-            .width(330.)
+            .width(368.)
+            .truncate()
             .show_ui(ui, |ui| {
                 for d in devices {
                     ui.selectable_value(
@@ -1531,8 +2339,8 @@ fn speaker_name(channel: usize) -> String {
     }
 }
 
-fn physical_channel(ui: &mut egui::Ui, label: &str, channel: &mut usize) {
+fn physical_channel(ui: &mut egui::Ui, label: &str, channel: &mut usize, count: usize) {
     ui.label(label);
     let mut displayed = *channel + 1;
-    if ui.add(egui::DragValue::new(&mut displayed).range(1..=64)).on_hover_text("Channel numbers start at 1. A mono microphone usually uses 1; stereo outputs usually use 1 for left and 2 for right. Check your interface routing.").changed() { *channel = displayed - 1; }
+    if ui.add(egui::DragValue::new(&mut displayed).range(1..=count.min(64))).on_hover_text("Channel numbers start at 1. A mono microphone usually uses 1; stereo outputs usually use 1 for left and 2 for right. Check your interface routing.").changed() { *channel = displayed - 1; }
 }

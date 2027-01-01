@@ -11,8 +11,9 @@ use std::{
         atomic::{AtomicBool, Ordering},
         Arc,
     },
-    time::{Duration, Instant},
+    time::Duration,
 };
+use tokio::time::Instant;
 use tonic::{
     transport::{Channel, Endpoint},
     Request,
@@ -126,7 +127,24 @@ enum Method {
     SetGain,
     Prepare,
 }
+// Keep time for restoration even if setup or streaming stalls. The microphone
+// allows 90 s including 30 s inspection and 2 s connection establishment.
+const READ: Duration = Duration::from_secs(4);
+const CHANGE: Duration = Duration::from_secs(7);
+const SETUP: Duration = Duration::from_secs(12);
+const PLAYBACK: Duration = Duration::from_secs(14);
+const SESSION: Duration = Duration::from_secs(57);
 impl Method {
+    fn limit(self) -> Duration {
+        match self {
+            Self::ReadMode | Self::ReadGain => READ,
+            Self::SetMode | Self::SetGain | Self::Prepare => CHANGE,
+        }
+    }
+    fn name(self) -> &'static str {
+        self.path().rsplit('/').next().unwrap()
+    }
+
     fn path(self) -> &'static str {
         match self {
             Self::ReadMode => "/dio.endpoint.EndpointDevice/GetOperationMode",
@@ -156,31 +174,27 @@ impl Control for Rpc {
         payload: Vec<u8>,
         cancel: Option<&AtomicBool>,
     ) -> Result<Vec<u8>> {
-        tokio::time::timeout(Duration::from_secs(4), async {
-            self.grpc.ready().await?;
-            if let Some(cancel) = cancel {
-                check_cancel(cancel)?;
-            }
-            let mut req = Request::new(Bytes::from(payload));
-            req.set_timeout(Duration::from_secs(3));
-            let r = self
-                .grpc
-                .unary(
-                    req,
-                    tonic::codegen::http::uri::PathAndQuery::from_static(method.path()),
-                    RawCodec,
-                )
-                .await?;
-            nad_v2::require_success_status(
-                r.metadata()
-                    .get("grpc-status")
-                    .map(|s| s.to_str())
-                    .transpose()?,
-            )?;
-            Ok(r.into_inner().to_vec())
-        })
-        .await
-        .map_err(|_| anyhow!("Native control request timed out: {}", method.path()))?
+        self.grpc.ready().await?;
+        if let Some(cancel) = cancel {
+            check_cancel(cancel)?;
+        }
+        let mut req = Request::new(Bytes::from(payload));
+        req.set_timeout(method.limit() - Duration::from_secs(1));
+        let r = self
+            .grpc
+            .unary(
+                req,
+                tonic::codegen::http::uri::PathAndQuery::from_static(method.path()),
+                RawCodec,
+            )
+            .await?;
+        nad_v2::require_success_status(
+            r.metadata()
+                .get("grpc-status")
+                .map(|s| s.to_str())
+                .transpose()?,
+        )?;
+        Ok(r.into_inner().to_vec())
     }
     async fn play(&mut self, cancel: &AtomicBool) -> Result<()> {
         let r = cancellable(
@@ -188,7 +202,7 @@ impl Control for Rpc {
                 self.grpc.ready().await?;
                 check_cancel(cancel)?;
                 let mut req = Request::new(Bytes::new());
-                req.set_timeout(Duration::from_secs(8));
+                req.set_timeout(PLAYBACK);
                 Ok(self
                     .grpc
                     .server_streaming(
@@ -201,9 +215,10 @@ impl Control for Rpc {
                     .await?)
             },
             cancel,
-            Duration::from_secs(8),
+            PLAYBACK,
         )
-        .await?;
+        .await
+        .context("waiting for the M10 to open the progress stream")?;
         let initial_status = r
             .metadata()
             .get("grpc-status")
@@ -212,23 +227,40 @@ impl Control for Rpc {
         let mut stream = r.into_inner();
         let mut messages = 0;
         loop {
-            if cancel.load(Ordering::Relaxed) {
-                bail!("Measurement cancelled; remote silence must be checked");
-            }
-            tokio::select! {
-                value = stream.message() => match value? {
-                    None => {
-                        let trailers=stream.trailers().await?;
-                        let status=trailers.as_ref().and_then(|m|m.get("grpc-status")).map(|s|s.to_str()).transpose()?;
-                        nad_v2::require_success_status(status.or(if messages==0 {initial_status.as_deref()}else{None}))?;
-                        return Ok(());
-                    },
-                    Some(value) => {
-                        messages += 1;
-                        ensure!(value.len() <= 4096 && messages <= 256, "Native progress stream exceeded bounds");
-                    }
-                },
-                _ = tokio::time::sleep(Duration::from_millis(100)) => {}
+            // Keep one read pending while polling Stop. A new message resets the
+            // idle timer, never the absolute limit imposed by run().
+            let next = cancellable(
+                async { Ok(stream.message().await?) },
+                cancel,
+                Duration::from_secs(10),
+            )
+            .await
+            .with_context(|| format!("waiting for M10 progress (updates received: {messages})"))?;
+            match next {
+                None => {
+                    let trailers = stream
+                        .trailers()
+                        .await
+                        .context("reading final M10 playback status")?;
+                    let status = trailers
+                        .as_ref()
+                        .and_then(|m| m.get("grpc-status"))
+                        .map(|s| s.to_str())
+                        .transpose()?;
+                    nad_v2::require_success_status(status.or(if messages == 0 {
+                        initial_status.as_deref()
+                    } else {
+                        None
+                    }))?;
+                    return Ok(());
+                }
+                Some(value) => {
+                    messages += 1;
+                    ensure!(
+                        value.len() <= 4096 && messages <= 256,
+                        "Native progress stream exceeded bounds"
+                    );
+                }
             }
         }
     }
@@ -286,21 +318,62 @@ fn read_gain(data: &[u8], speaker: u32) -> Result<f64> {
     // decoder is shared with the metadata client, including omitted zero fields.
     nad_v2::parse_stimulus_gain(data, speaker)
 }
-async fn run<C: Control>(c: &mut C, p: &MeasurementPlan, cancel: &AtomicBool) -> Result<()> {
-    let mode_before = nad_v2::parse_operation_mode(&c.call(Method::ReadMode, vec![], None).await?)?;
+// Bound and label the entire RPC, including readiness and the final status.
+// Never retry a command that may already have reached the amplifier.
+async fn command<C: Control>(
+    c: &mut C,
+    method: Method,
+    payload: Vec<u8>,
+    stage: &str,
+    setup: Option<(&AtomicBool, Instant)>,
+) -> Result<Vec<u8>> {
+    let start = Instant::now();
+    let result = if let Some((cancel, deadline)) = setup {
+        let remaining = deadline.saturating_duration_since(start);
+        cancellable(
+            c.call(method, payload, Some(cancel)),
+            cancel,
+            method.limit().min(remaining),
+        )
+        .await
+    } else {
+        tokio::time::timeout(method.limit(), c.call(method, payload, None))
+            .await
+            .unwrap_or_else(|_| Err(anyhow!("M10 request timed out")))
+    };
+    result.with_context(|| {
+        format!(
+            "M10 {stage} · {} failed after {:.1}s",
+            method.name(),
+            start.elapsed().as_secs_f32()
+        )
+    })
+}
+
+async fn snapshot<C: Control>(
+    c: &mut C,
+    speaker: u32,
+    stage: &str,
+) -> Result<(NativeOperationMode, f64)> {
+    let mode =
+        nad_v2::parse_operation_mode(&command(c, Method::ReadMode, vec![], stage, None).await?)?;
     ensure!(
-        !mode_before.measure_enabled && !mode_before.streaming_enabled,
-        "Amplifier is already busy measuring"
+        !mode.measure_enabled && !mode.streaming_enabled,
+        "M10 is in measurement or streaming mode"
     );
-    let gain_before = read_gain(
-        &c.call(Method::ReadGain, vec![8, p.speaker as u8], None)
-            .await?,
-        p.speaker,
+    let gain = read_gain(
+        &command(c, Method::ReadGain, vec![8, speaker as u8], stage, None).await?,
+        speaker,
     )?;
     ensure!(
-        gain_before.is_finite() && (-200. ..=24.).contains(&gain_before),
+        gain.is_finite() && (-200. ..=24.).contains(&gain),
         "Invalid saved speaker gain"
     );
+    Ok((mode, gain))
+}
+
+async fn run<C: Control>(c: &mut C, p: &MeasurementPlan, cancel: &AtomicBool) -> Result<()> {
+    let (mode_before, gain_before) = snapshot(c, p.speaker, "before measurement").await?;
     if cancel.load(Ordering::Relaxed) {
         bail!("Measurement cancelled before amplifier changes");
     }
@@ -311,70 +384,77 @@ async fn run<C: Control>(c: &mut C, p: &MeasurementPlan, cancel: &AtomicBool) ->
         measure_enabled: true,
         streaming_enabled: false,
     };
-    let result = tokio::time::timeout(Duration::from_secs(20), async {
-        cancellable(
-            c.call(Method::SetMode, mode_payload(&active), Some(cancel)),
-            cancel,
-            Duration::from_secs(4),
-        )
-        .await?;
-        cancellable(
-            c.call(
-                Method::SetGain,
-                gain_payload(p.speaker, p.gain_db),
-                Some(cancel),
-            ),
-            cancel,
-            Duration::from_secs(4),
+    let result = async {
+        let setup = Some((cancel, Instant::now() + SETUP));
+        command(c, Method::SetMode, mode_payload(&active), "setup", setup).await?;
+        command(
+            c,
+            Method::SetGain,
+            gain_payload(p.speaker, p.gain_db),
+            "setup",
+            setup,
         )
         .await?;
         // Built-in LOG_SWEEP type3, variant0, one packed speaker, loop=false.
-        cancellable(
-            c.call(
-                Method::Prepare,
-                vec![10, 2, 8, 3, 34, 1, p.speaker as u8],
-                Some(cancel),
-            ),
-            cancel,
-            Duration::from_secs(4),
+        command(
+            c,
+            Method::Prepare,
+            vec![10, 2, 8, 3, 34, 1, p.speaker as u8],
+            "setup",
+            setup,
         )
         .await?;
-        if cancel.load(Ordering::Relaxed) {
-            bail!("Measurement cancelled before playback");
-        }
-        c.play(cancel).await
-    })
-    .await
-    .map_err(|_| anyhow!("Native measurement exceeded its 20-second control deadline"))
-    .and_then(|r| r);
-    // Attempt both restorations even when the first fails, including uncertain
-    // outcomes after a timed-out setter. No filter slots are involved.
-    let gain_restore = c
-        .call(Method::SetGain, gain_payload(p.speaker, gain_before), None)
-        .await;
-    let mode_restore = c
-        .call(Method::SetMode, mode_payload(&mode_before), None)
-        .await;
-    if gain_restore.is_err() || mode_restore.is_err() {
-        bail!(
-            "{} Amplifier restoration failed: gain={:?}, mode={:?}",
-            result.err().map_or(String::new(), |e| format!("{e:#};")),
-            gain_restore.err(),
-            mode_restore.err()
-        );
+        check_cancel(cancel)?;
+        let started = Instant::now();
+        cancellable(c.play(cancel), cancel, PLAYBACK)
+            .await
+            .with_context(|| {
+                format!(
+                    "M10 playback · StartStimuli failed after {:.1}s",
+                    started.elapsed().as_secs_f32()
+                )
+            })
     }
-    let after = nad_v2::parse_operation_mode(&c.call(Method::ReadMode, vec![], None).await?)?;
-    let after_gain = read_gain(
-        &c.call(Method::ReadGain, vec![8, p.speaker as u8], None)
-            .await?,
-        p.speaker,
-    )?;
-    ensure!(
-        mode_payload(&after) == mode_payload(&mode_before)
-            && (after_gain - gain_before).abs() < 1e-9,
-        "Amplifier state restoration could not be verified"
-    );
-    result
+    .await;
+
+    // Try both restores even after an ambiguous write. Read back even when an
+    // acknowledgement was lost, without hiding the original failure.
+    let gain = command(
+        c,
+        Method::SetGain,
+        gain_payload(p.speaker, gain_before),
+        "restoring gain",
+        None,
+    )
+    .await;
+    let mode = command(
+        c,
+        Method::SetMode,
+        mode_payload(&mode_before),
+        "restoring mode",
+        None,
+    )
+    .await;
+    let verified = snapshot(c, p.speaker, "checking restoration")
+        .await
+        .and_then(|(after, after_gain)| {
+            ensure!(
+                mode_payload(&after) == mode_payload(&mode_before)
+                    && (after_gain - gain_before).abs() < 1e-9,
+                "M10 mode or stimulus gain differs from the saved value"
+            );
+            Ok(())
+        });
+    if gain.is_err() || mode.is_err() || verified.is_err() {
+        let details = [result.err(), gain.err(), mode.err(), verified.err()]
+            .into_iter()
+            .flatten()
+            .map(|e| format!("{e:#}"))
+            .collect::<Vec<_>>()
+            .join(". ");
+        bail!("Amplifier restoration failed or was not acknowledged. Check the M10 before retrying. {details}");
+    }
+    result.context("M10 mode and stimulus gain verified restored")
 }
 
 /// Explicit playback action, intended to run after the microphone stream starts.
@@ -399,7 +479,7 @@ pub fn play_log_sweep(
     runtime.block_on(async {
         let channel = Endpoint::from_shared(url)?
             .connect_timeout(Duration::from_secs(2))
-            .timeout(Duration::from_secs(8))
+            .timeout(PLAYBACK)
             .connect()
             .await?;
         let mut c = Rpc {
@@ -407,9 +487,9 @@ pub fn play_log_sweep(
                 .max_encoding_message_size(1024 * 1024)
                 .max_decoding_message_size(1024 * 1024),
         };
-        tokio::time::timeout(Duration::from_secs(48), run(&mut c, &p, &cancel))
+        tokio::time::timeout(SESSION, run(&mut c, &p, &cancel))
             .await
-            .map_err(|_| anyhow!("Native measurement and restoration exceeded 48 seconds"))?
+            .map_err(|_| anyhow!("M10 measurement timed out. Restoration unverified. Check the M10 before retrying"))?
     })?;
     Ok(p)
 }
@@ -458,6 +538,8 @@ mod tests {
         events: Vec<String>,
         fail_at: Option<usize>,
         fail_play: bool,
+        delay_at: Option<(usize, u64)>,
+        playback_delay: u64,
         cancel_after: Option<(usize, Arc<AtomicBool>)>,
     }
     impl Fake {
@@ -468,6 +550,8 @@ mod tests {
                 events: vec![],
                 fail_at: None,
                 fail_play: false,
+                delay_at: None,
+                playback_delay: 0,
                 cancel_after: None,
             }
         }
@@ -502,6 +586,11 @@ mod tests {
                     vec![]
                 }
             };
+            if let Some((index, seconds)) = self.delay_at {
+                if index == self.events.len() - 1 {
+                    tokio::time::sleep(Duration::from_secs(seconds)).await;
+                }
+            }
             // Simulate an ambiguous failure after a setter already took effect.
             if let Some((index, cancel)) = &self.cancel_after {
                 if *index == self.events.len() - 1 {
@@ -517,12 +606,81 @@ mod tests {
             self.events.push("Play".into());
             assert!(self.mode.measure_enabled && !self.mode.filtering_enabled);
             assert_eq!(self.gains, [-4., -15.]);
+            if self.playback_delay != 0 {
+                tokio::time::sleep(Duration::from_secs(self.playback_delay)).await;
+            }
             if self.fail_play {
                 bail!("Injected stream failure");
             }
             Ok(())
         }
     }
+    #[tokio::test(start_paused = true)]
+    async fn delayed_setup_and_playback_still_fit() {
+        let mut f = Fake::new();
+        f.delay_at = Some((4, 5));
+        f.playback_delay = 9;
+        run(&mut f, &example_plan(), &AtomicBool::new(false))
+            .await
+            .unwrap();
+        assert_eq!(f.events.iter().filter(|e| *e == "Play").count(), 1);
+        assert_eq!(f.gains, [-4., 0.]);
+        assert_eq!(mode_payload(&f.mode), mode_payload(&original_mode()));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn deadline_reports_failed_command_without_replaying() {
+        for (index, method) in [
+            (2, "SetOperationMode"),
+            (3, "SetStimuliGain"),
+            (4, "PrepareStimuli"),
+            (5, "StartStimuli"),
+        ] {
+            let mut f = Fake::new();
+            f.delay_at = Some((index, 30));
+            f.playback_delay = 30;
+            let failure = run(&mut f, &example_plan(), &AtomicBool::new(false))
+                .await
+                .unwrap_err();
+            let detail = format!("{failure:#}");
+            assert!(
+                detail.contains(method)
+                    && detail.contains("verified restored")
+                    && detail.contains("deadline"),
+                "{detail}"
+            );
+            assert_eq!(
+                f.events.iter().filter(|e| *e == "Play").count(),
+                usize::from(index == 5)
+            );
+            assert_eq!(f.gains, [-4., 0.]);
+            assert_eq!(mode_payload(&f.mode), mode_payload(&original_mode()));
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn verification_failure_preserves_original_failure() {
+        let mut f = Fake::new();
+        f.fail_play = true;
+        f.delay_at = Some((9, 20));
+        let failure = run(&mut f, &example_plan(), &AtomicBool::new(false))
+            .await
+            .unwrap_err();
+        let msg = format!("{failure:#}");
+        assert!(
+            msg.contains("StartStimuli")
+                && msg.contains("GetStimuliGain")
+                && msg.contains("Check the M10"),
+            "{msg}"
+        );
+    }
+
+    #[test]
+    fn deadlines_leave_full_cleanup_and_recording_margin() {
+        assert!(4 * READ + 2 * CHANGE + SETUP + PLAYBACK < SESSION);
+        assert!(Duration::from_secs(30 + 2) + SESSION < Duration::from_secs(90));
+    }
+
     fn exercise(fake: &mut Fake, cancel: bool) -> Result<()> {
         tokio::runtime::Builder::new_current_thread()
             .enable_all()
@@ -568,7 +726,10 @@ mod tests {
         f.fail_at = Some(6);
         let error = exercise(&mut f, false).unwrap_err().to_string();
         assert!(error.contains("restoration failed"));
-        assert_eq!(f.events.last().unwrap(), "SetMode");
+        assert_eq!(
+            &f.events[6..],
+            ["SetGain", "SetMode", "ReadMode", "ReadGain"]
+        );
     }
     #[test]
     fn cancellation_between_setup_steps_skips_remaining_setup_and_restores() {
@@ -647,3 +808,6 @@ mod tests {
         assert!(reference(&bad).is_err());
     }
 }
+
+#[cfg(test)]
+mod transport_tests;

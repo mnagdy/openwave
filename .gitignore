@@ -8,3 +8,4 @@
 *.ogg
 .env
 .env.*
+/assets/*.iconset/

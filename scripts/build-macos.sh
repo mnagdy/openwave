@@ -8,7 +8,7 @@ mkdir -p "$app_dir/Contents/MacOS" "$app_dir/Contents/Resources"
 build_dir=${CARGO_TARGET_DIR:-target}
 cp "$build_dir/release/open-room" "$app_dir/Contents/MacOS/open-room"
 cp scripts/Info.plist "$app_dir/Contents/Info.plist"
-cp LICENSE THIRD_PARTY_LICENSES.txt "$app_dir/Contents/Resources/"
+cp assets/OpenWave.icns LICENSE THIRD_PARTY_LICENSES.txt "$app_dir/Contents/Resources/"
 if xattr "$app_dir" | grep -q '^com.apple.FinderInfo$'; then
     xattr -d com.apple.FinderInfo "$app_dir"
 fi

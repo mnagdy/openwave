@@ -24,7 +24,9 @@ use tonic::{
     Request,
 };
 
-const MAX_BODY: usize = 1024 * 1024;
+use crate::nad_wire::{
+    fields, integer, nested, one, slot_identity, text, SlotIdentity, Value, MAX_BODY,
+};
 const MAX_PROGRESS: usize = 512;
 const PREFIX: &str = "/dio.endpoint.EndpointDevice/";
 
@@ -305,8 +307,8 @@ pub fn upload_candidate(
             "Transfer cancelled before inspection"
         );
         ensure!(
-            slot == 1 || slot == 2,
-            "Only public candidate slots 1 or 2 are supported"
+            slot < crate::nad_filters::USER_SLOTS,
+            "Only user filter slots are supported"
         );
         session.validate()?;
         let metadata =
@@ -335,7 +337,7 @@ pub fn upload_candidate(
                 preserved.push(identity);
             }
             let candidate=bounded(transport.read_slot(slot),&cancel,snapshot_deadline).await?;
-            ensure!(candidate.name.is_empty() && (candidate.inputs,candidate.outputs,candidate.sections)==(2,2,1),"Candidate slot became occupied or changed topology; transfer not started");
+            ensure!(candidate.name.is_empty() && candidate.uuid.is_none() && candidate.time==0 && candidate.family.is_empty() && (candidate.inputs,candidate.outputs,candidate.sections)==(2,2,1),"Candidate slot became occupied or changed topology; transfer not started");
             let progress=execute(&mut transport,&package,&cancel,&mut state).await?;
             // After commit acknowledgment, perform read-only verification even if
             // cancellation was subsequently requested; no further write is sent.
@@ -352,7 +354,8 @@ pub fn upload_candidate(
                 note:"Commit status and slot metadata acknowledged only; coefficients and acoustic response are unverified. No explicit activation was sent. Firmware activation behavior on commit is unknown.".into()})
         })
     })();
-    outcome.map_err(|e| state.failure(e))
+    // Keep the underlying measurement or model failure alongside speaker context.
+    outcome.map_err(|e| state.failure(format!("{e:#}")))
 }
 
 async fn execute<T: Transport>(
@@ -400,7 +403,7 @@ async fn execute<T: Transport>(
 
 fn validate_plan(package: &TransferPackage) -> Result<Vec<Method>> {
     ensure!(
-        package.slot == 1 || package.slot == 2,
+        package.slot < crate::nad_filters::USER_SLOTS,
         "Invalid public candidate slot"
     );
     ensure!(
@@ -494,142 +497,6 @@ fn validate_plan(package: &TransferPackage) -> Result<Vec<Method>> {
     Ok(methods)
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct SlotIdentity {
-    index: u32,
-    name: String,
-    family: String,
-    inputs: u32,
-    outputs: u32,
-    sections: u32,
-    time: u64,
-    uuid: Option<(u64, u64)>,
-}
-enum Value<'a> {
-    Varint(u64),
-    Fixed32([u8; 4]),
-    Fixed64,
-    Bytes(&'a [u8]),
-}
-struct Field<'a> {
-    number: u32,
-    value: Value<'a>,
-}
-fn read_varint(bytes: &[u8], position: &mut usize) -> Result<u64> {
-    let mut value = 0u64;
-    for shift in (0..70).step_by(7) {
-        let byte = *bytes.get(*position).context("Truncated protobuf varint")?;
-        *position += 1;
-        ensure!(shift < 63 || byte <= 1, "Protobuf varint overflow");
-        value |= u64::from(byte & 127) << shift;
-        if byte & 128 == 0 {
-            return Ok(value);
-        }
-    }
-    bail!("Invalid protobuf varint")
-}
-fn fields(bytes: &[u8]) -> Result<Vec<Field<'_>>> {
-    ensure!(bytes.len() <= MAX_BODY, "Protobuf body exceeds 1 MiB");
-    let mut p = 0;
-    let mut result = Vec::new();
-    while p < bytes.len() {
-        ensure!(result.len() < 256, "Protobuf has too many fields");
-        let tag = read_varint(bytes, &mut p)?;
-        let number = u32::try_from(tag >> 3)?;
-        ensure!(
-            number > 0 && number <= 0x1fffffff,
-            "Invalid protobuf field number"
-        );
-        let value = match tag & 7 {
-            0 => Value::Varint(read_varint(bytes, &mut p)?),
-            1 => {
-                let end = p.checked_add(8).context("Field overflow")?;
-                ensure!(end <= bytes.len(), "Truncated fixed64");
-                p = end;
-                Value::Fixed64
-            }
-            2 => {
-                let len = usize::try_from(read_varint(bytes, &mut p)?)?;
-                let end = p.checked_add(len).context("Field overflow")?;
-                ensure!(end <= bytes.len(), "Truncated protobuf bytes");
-                let value = &bytes[p..end];
-                p = end;
-                Value::Bytes(value)
-            }
-            5 => {
-                let end = p.checked_add(4).context("Field overflow")?;
-                let v: [u8; 4] = bytes.get(p..end).context("Truncated fixed32")?.try_into()?;
-                p = end;
-                Value::Fixed32(v)
-            }
-            _ => bail!("Unsupported protobuf wire type"),
-        };
-        result.push(Field { number, value });
-    }
-    Ok(result)
-}
-fn one<'a, 'b>(fields: &'b [Field<'a>], number: u32) -> Result<Option<&'b Value<'a>>> {
-    let mut values = fields.iter().filter(|f| f.number == number);
-    let first = values.next();
-    ensure!(values.next().is_none(), "Duplicate singular protobuf field");
-    Ok(first.map(|f| &f.value))
-}
-fn integer(fields: &[Field<'_>], number: u32) -> Result<u64> {
-    match one(fields, number)? {
-        None => Ok(0),
-        Some(Value::Varint(v)) => Ok(*v),
-        _ => bail!("Wrong integer wire type"),
-    }
-}
-fn nested<'a>(fields: &[Field<'a>], number: u32) -> Result<Option<&'a [u8]>> {
-    match one(fields, number)? {
-        None => Ok(None),
-        Some(Value::Bytes(v)) => Ok(Some(v)),
-        _ => bail!("Wrong nested wire type"),
-    }
-}
-fn text(fields: &[Field<'_>], number: u32) -> Result<String> {
-    let value = nested(fields, number)?.unwrap_or(&[]);
-    ensure!(value.len() <= 4096, "Slot string exceeds bound");
-    Ok(std::str::from_utf8(value)?.into())
-}
-fn slot_identity(bytes: &[u8]) -> Result<SlotIdentity> {
-    let f = fields(bytes)?;
-    let index = u32::try_from(integer(&f, 1)?)?;
-    let inputs = u32::try_from(integer(&f, 4)?)?;
-    let outputs = u32::try_from(integer(&f, 5)?)?;
-    let sections = u32::try_from(integer(&f, 9)?)?;
-    ensure!(
-        index < 16 && inputs <= 64 && outputs <= 64 && sections <= 16,
-        "Slot fields exceed inspected metadata bounds"
-    );
-    let time = integer(&f, 10)?;
-    ensure!(
-        time <= i64::MAX as u64,
-        "Negative/overflowing creation time"
-    );
-    let uuid = if let Some(raw) = nested(&f, 11)? {
-        let f = fields(raw)?;
-        let pair = (integer(&f, 1)?, integer(&f, 2)?);
-        if pair == (0, 0) {
-            None
-        } else {
-            Some(pair)
-        }
-    } else {
-        None
-    };
-    Ok(SlotIdentity {
-        index,
-        name: text(&f, 2)?,
-        family: text(&f, 3)?,
-        inputs,
-        outputs,
-        sections,
-        time,
-        uuid,
-    })
-}
 fn confirm_identity(actual: &SlotIdentity, expected: &SlotIdentity) -> Result<()> {
     ensure!(
         actual == expected,
@@ -754,6 +621,7 @@ mod tests {
             creation_time_ms: time,
             unique_id: uuid::Uuid::from_u128((2u128 << 64) | 1).to_string(),
             attenuation_db: 0.,
+            level_report: None,
             hardware_validated: false,
             transfer_semantics_verified: false,
             ready_for_device_write: false,
@@ -812,6 +680,101 @@ mod tests {
             .enable_all()
             .build()
             .unwrap()
+    }
+    #[test]
+    fn full_range_stereo_preserves_treble_in_every_encoded_rate() -> Result<()> {
+        use crate::{dsp::Point, session::Measurement};
+        use rustfft::num_complex::Complex64;
+
+        // Only the left response has a peak at 4 kHz, only the right at 8 kHz.
+        let point = |hz, db| Point { hz, db };
+        let mut session = Session {
+            high_hz: 20_000.,
+            target: vec![point(20., 0.), point(20_000., 0.)],
+            ..Session::default()
+        };
+        for (channel, peak) in [4000., 8000.].into_iter().enumerate() {
+            session.measurements.push(Measurement {
+                channel,
+                position: 0,
+                points: vec![
+                    point(20., 0.),
+                    point(peak * 0.7, 0.),
+                    point(peak * 0.9, 4.),
+                    point(peak * 1.1, 4.),
+                    point(peak * 1.4, 0.),
+                    point(20_000., 0.),
+                ],
+                source: "Synthetic treble peak".into(),
+                included: true,
+                calibration_applied: true,
+                placement: None,
+            });
+        }
+        let device = nad_transfer::tests::test_device();
+        let p = nad_transfer::prepare_session_package(&session, &device, 1, "Stereo")?;
+        assert!(!p.hardware_validated && !p.includes_activation && !p.ready_for_device_write);
+        assert_eq!(p.model_summaries.len(), 6);
+        let cancel = Arc::new(AtomicBool::new(false));
+        let mut mock = Mock::new(cancel.clone());
+        let mut state = State::default();
+        runtime().block_on(execute(&mut mock, &p, &cancel, &mut state))?;
+        assert!(state.acknowledged && state.unary == 30);
+
+        // Check the actual packed high FIR, independently of the model summary.
+        for (i, rate) in [32_000., 44_100., 48_000.].into_iter().enumerate() {
+            for (index, peak, flat) in [(5, 4000., 8000.), (11, 8000., 4000.)] {
+                let cell = fields(p.calls[i * 8 + index].payload.as_deref().unwrap())?;
+                let fir = fields(nested(&cell, 2)?.unwrap())?;
+                let packed = nested(&fir, 2)?.unwrap();
+                assert_eq!(packed.len(), 1024 * 4);
+                let gain = |hz: f64| {
+                    let step = -std::f64::consts::TAU * hz / rate;
+                    let response: Complex64 = packed
+                        .as_chunks::<4>()
+                        .0
+                        .iter()
+                        .enumerate()
+                        .map(|(n, b)| {
+                            let tap = f32::from_le_bytes(*b);
+                            Complex64::from_polar(tap as f64, step * n as f64)
+                        })
+                        .sum();
+                    20. * response.norm().log10() + p.attenuation_db
+                };
+                assert!((gain(peak) + 4.).abs() < 1., "{rate} Hz, peak at {peak} Hz");
+                assert!(gain(flat).abs() < 1., "{rate} Hz, flat at {flat} Hz");
+            }
+        }
+        assert!(p.level_report.is_none());
+        session.native_trim_limit_db = Some(3.);
+        // Exercise the same package rebuild used at transfer time.
+        for measurement in &mut session.measurements {
+            for point in &mut measurement.points {
+                point.db *= 3.;
+            }
+        }
+        session.native_filter_name = "Evening · Flat".into();
+        let preview =
+            nad_transfer::prepare_session_package(&session, &device, 1, session.filter_name())?;
+        let upload = nad_transfer::prepare_session_package(&session, &device, 1, &preview.name)?;
+        assert_eq!(preview.name, "Evening · Flat");
+        assert_eq!(
+            slot_identity(upload.calls[0].payload.as_deref().unwrap())?.name,
+            preview.name
+        );
+        assert!(preview.level_report.as_ref().unwrap().full_attenuation_db > 3.);
+        assert!(upload.attenuation_db <= 3.);
+        assert_eq!(preview.attenuation_db, upload.attenuation_db);
+        assert_ne!(preview.unique_id, upload.unique_id);
+        for (a, b) in preview.calls.iter().zip(&upload.calls).skip(1) {
+            assert_eq!(a.payload, b.payload);
+        }
+        let mut state = State::default();
+        let mut mock = Mock::new(cancel.clone());
+        runtime().block_on(execute(&mut mock, &upload, &cancel, &mut state))?;
+        assert!(state.acknowledged && state.unary == 30);
+        Ok(())
     }
     #[test]
     fn simulated_success_requires_complete_exact_sequence() {

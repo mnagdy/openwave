@@ -39,7 +39,7 @@ pub fn capture_pair(
             }
             Err(error) => {
                 let speaker = if channel == 0 { "Left" } else { "Right" };
-                result.failure = Some(format!("{speaker} speaker measurement failed: {error:#}. Keep the microphone here and retry this position."));
+                result.failure = Some(format!("{speaker} speaker measurement failed: {error:#}"));
                 break;
             }
         }
@@ -47,12 +47,42 @@ pub fn capture_pair(
     result
 }
 
+/// Recording progress and inclusion are independent. Retakes count once per side.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PositionState {
+    Empty,
+    LeftOnly,
+    RightOnly,
+    Review,
+    Included,
+}
+
+impl PositionState {
+    pub fn complete(self) -> bool {
+        matches!(self, Self::Review | Self::Included)
+    }
+}
+
+pub fn position_state(measurements: &[Measurement], placement: Placement) -> PositionState {
+    let mut included = [None; 2];
+    for m in measurements
+        .iter()
+        .filter(|m| m.placement == Some(placement) && m.channel < 2)
+    {
+        let side = &mut included[m.channel];
+        *side = Some(side.unwrap_or(false) || m.included);
+    }
+    match included {
+        [None, None] => PositionState::Empty,
+        [Some(_), None] => PositionState::LeftOnly,
+        [None, Some(_)] => PositionState::RightOnly,
+        [Some(true), Some(true)] => PositionState::Included,
+        _ => PositionState::Review,
+    }
+}
+
 pub fn position_complete(measurements: &[Measurement], placement: Placement) -> bool {
-    (0..2).all(|channel| {
-        measurements
-            .iter()
-            .any(|m| m.channel == channel && m.placement == Some(placement))
-    })
+    position_state(measurements, placement).complete()
 }
 
 /// Both responses use the same new take index, even when old channel counts differ.

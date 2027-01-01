@@ -51,8 +51,9 @@ enum Command {
         output: PathBuf,
         #[arg(long, default_value_t = 1)]
         slot: u32,
-        #[arg(long, default_value = "OpenRoom")]
-        name: String,
+        /// Exact player label. Defaults to the session name for this filter.
+        #[arg(long)]
+        name: Option<String>,
     },
     /// Inspect a saved Dirac Live project
     InspectProject { path: PathBuf },
@@ -170,7 +171,8 @@ fn main() -> Result<()> {
             let d = device::inspect_dirac(&address)?;
             anyhow::ensure!(d.version == 2, "Native package requires interface v2");
             let metadata = nad_v2::inspect(&address, d.control_port)?;
-            let package = nad_transfer::prepare_session_package(&s, &metadata, slot, &name)?;
+            let label = name.as_deref().unwrap_or_else(|| s.filter_name());
+            let package = nad_transfer::prepare_session_package(&s, &metadata, slot, label)?;
             std::fs::write(&output, serde_json::to_vec_pretty(&package)?)?;
             println!("Saved {} proposed calls, {} payload bytes; no device writes. Hardware verification pending.",package.calls.len(),package.total_payload_bytes);
             Ok(())

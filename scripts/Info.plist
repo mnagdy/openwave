@@ -7,7 +7,8 @@
 <key>CFBundleDisplayName</key><string>OpenWave</string>
 <key>CFBundlePackageType</key><string>APPL</string>
 <key>CFBundleShortVersionString</key><string>0.1.0</string>
-<key>CFBundleVersion</key><string>1</string>
+<key>CFBundleVersion</key><string>8</string>
+<key>CFBundleIconFile</key><string>OpenWave.icns</string>
 <key>LSMinimumSystemVersion</key><string>12.0</string>
 <key>NSHighResolutionCapable</key><true/>
 <key>NSMicrophoneUsageDescription</key><string>OpenWave uses your selected microphone to measure speaker and room response.</string>

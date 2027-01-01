@@ -29,6 +29,12 @@ pub struct Session {
     pub low_hz: f64,
     pub high_hz: f64,
     pub max_boost_db: f64,
+    /// Optional limit on stereo attenuation for direct M10 filters only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub native_trim_limit_db: Option<f64>,
+    /// Optional player label. An empty string follows the playback mode.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub native_filter_name: String,
     pub measurements: Vec<Measurement>,
     pub calibration: Vec<Point>,
     #[serde(default)]
@@ -44,6 +50,8 @@ impl Default for Session {
             low_hz: 30.,
             high_hz: 500.,
             max_boost_db: 0.,
+            native_trim_limit_db: None,
+            native_filter_name: String::new(),
             measurements: vec![],
             calibration: vec![],
             listening_area: ListeningArea::default(),
@@ -51,8 +59,30 @@ impl Default for Session {
     }
 }
 impl Session {
+    pub fn default_filter_name(&self) -> &'static str {
+        if self.native_trim_limit_db.is_some() {
+            "OpenWave — Level"
+        } else {
+            "OpenWave — Stereo"
+        }
+    }
+
+    pub fn filter_name(&self) -> &str {
+        let name = self.native_filter_name.trim();
+        if name.is_empty() {
+            self.default_filter_name()
+        } else {
+            name
+        }
+    }
+
     pub fn validate(&self) -> Result<()> {
         self.listening_area.validate()?;
+        anyhow::ensure!(
+            self.native_trim_limit_db
+                .is_none_or(|db| (3. ..=12.).contains(&db)),
+            "M10 attenuation budget must be 3–12 dB"
+        );
         anyhow::ensure!(self.version == 1, "Unsupported OpenRoom session version");
         anyhow::ensure!(
             (8000..=192000).contains(&self.sample_rate),
@@ -269,6 +299,25 @@ mod tests {
             .iter()
             .zip(after)
             .all(|(a, b)| (a.db - b.db).abs() < 1e-8));
+    }
+    #[test]
+    fn filter_names_round_trip_and_legacy_sessions_follow_mode() {
+        let legacy = serde_json::to_string(&Session::default()).unwrap();
+        assert!(!legacy.contains("native_filter_name"));
+        let mut s: Session = serde_json::from_str(&legacy).unwrap();
+        assert_eq!(s.filter_name(), "OpenWave — Stereo");
+        s.native_trim_limit_db = Some(6.);
+        assert_eq!(s.filter_name(), "OpenWave — Level");
+        s.native_filter_name = "  Café · 6 dB  ".into();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("session.json");
+        s.save(&path).unwrap();
+        let mut restored = Session::load(&path).unwrap();
+        assert_eq!(restored.filter_name(), "Café · 6 dB");
+        restored.native_trim_limit_db = None;
+        assert_eq!(restored.filter_name(), "Café · 6 dB");
+        restored.native_filter_name.clear();
+        assert_eq!(restored.filter_name(), "OpenWave — Stereo");
     }
     #[test]
     fn removes_input_gain_before_power_average() {

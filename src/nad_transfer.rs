@@ -12,6 +12,20 @@ const MAX_PAYLOAD: usize = 1024 * 1024;
 const MAX_CALLS: usize = 32;
 const PREFIX: &str = "/dio.endpoint.EndpointDevice/";
 
+/// Validate the complete UTF-8 label written into the M10 slot metadata.
+pub fn validate_filter_name(name: &str) -> Result<()> {
+    ensure!(!name.trim().is_empty(), "Enter a filter name.");
+    ensure!(
+        !name.chars().any(char::is_control),
+        "Remove control characters from the filter name."
+    );
+    ensure!(
+        name.trim().len() <= 80,
+        "Shorten the filter name to 80 UTF-8 bytes or fewer."
+    );
+    Ok(())
+}
+
 /// Prepare a stereo package from included measurements. Performs no device writes.
 pub fn prepare_session_package(
     session: &crate::session::Session,
@@ -20,18 +34,29 @@ pub fn prepare_session_package(
     name: &str,
 ) -> Result<TransferPackage> {
     session.validate()?;
-    let mut designs = Vec::new();
-    for speaker in 0..2 {
-        let measured = session.average(speaker)?;
-        designs.push(native_dsp::design(
-            &measured,
-            &session.target,
-            session.low_hz,
-            session.high_hz,
-            session.max_boost_db,
-        )?);
-    }
-    build_package(device, &designs, slot, name)
+    validate_filter_name(name)?;
+    // Validate both channels before spending time modeling all rates for either.
+    let stereo = [
+        (
+            "Left",
+            session.average(0).context("Left speaker measurements")?,
+        ),
+        (
+            "Right",
+            session.average(1).context("Right speaker measurements")?,
+        ),
+    ];
+    let (designs, level_report) = native_dsp::stereo_design(
+        &stereo,
+        &session.target,
+        session.low_hz,
+        session.high_hz,
+        session.max_boost_db,
+        session.native_trim_limit_db,
+    )?;
+    let mut package = build_package(device, &designs, slot, name)?;
+    package.level_report = level_report;
+    Ok(package)
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -57,6 +82,8 @@ pub struct TransferPackage {
     pub creation_time_ms: i64,
     pub unique_id: String,
     pub attenuation_db: f64,
+    #[serde(default)]
+    pub level_report: Option<native_dsp::LevelReport>,
     pub hardware_validated: bool,
     pub transfer_semantics_verified: bool,
     pub ready_for_device_write: bool,
@@ -72,6 +99,8 @@ pub struct TransferPackage {
 pub struct FilterModelSummary {
     pub speaker: u32,
     pub sample_rate: u32,
+    #[serde(default)]
+    pub upper_hz: f64,
     pub filter_approximation_error_db: f64,
     pub room_target_residual_db: f64,
 }
@@ -207,8 +236,8 @@ fn metadata(device: &nad_v2::NativeDevice, slot: u32) -> Result<()> {
         "complete native topology metadata is required"
     );
     ensure!(
-        slot == 1 || slot == 2,
-        "only public candidate slots 1 or 2 may be previewed"
+        slot < crate::nad_filters::USER_SLOTS,
+        "only user filter slots may be previewed"
     );
     ensure!(
         device.reported_slot_count >= 3,
@@ -230,7 +259,7 @@ fn metadata(device: &nad_v2::NativeDevice, slot: u32) -> Result<()> {
         .find(|s| s.index == slot)
         .context("candidate slot was not inspected")?;
     ensure!(
-        selected.name.is_empty(),
+        selected.name.is_empty() && selected.filter_type_name.is_empty(),
         "candidate slot is named: existing filter must be preserved"
     );
     ensure!(
@@ -430,10 +459,7 @@ pub fn build_package(
     name: &str,
 ) -> Result<TransferPackage> {
     metadata(device, slot)?;
-    ensure!(
-        !name.trim().is_empty() && name.len() <= 80 && !name.chars().any(char::is_control),
-        "filter display name must be 1–80 bytes without control characters"
-    );
+    validate_filter_name(name)?;
     validate_designs(device, designs)?;
     let mut aligned = designs.to_vec();
     let attenuation_db = native_dsp::align_speaker_headroom(&mut aligned)?;
@@ -444,19 +470,30 @@ pub fn build_package(
         .filter(|s| !s.filter_type_name.is_empty())
         .map(|s| s.filter_type_name.as_str())
         .collect();
-    ensure!(
-        families.len() == 1,
-        "a single observed nonempty compatible filter-family string is required"
-    );
-    let family = *families
-        .iter()
-        .next()
-        .context("missing compatible filter family")?;
+    // After removal of the last filter no family string remains to read.
+    // Only a completely empty, fully enumerated M10 may use the known family.
+    let family = if families.is_empty()
+        && device.slots.len() == device.reported_slot_count as usize
+        && device
+            .slots
+            .iter()
+            .all(|s| s.name.is_empty() && s.index < device.reported_slot_count)
+    {
+        crate::nad_filters::LIVE
+    } else {
+        ensure!(
+            families.len() == 1,
+            "a single compatible filter family is required"
+        );
+        *families
+            .first()
+            .context("missing compatible filter family")?
+    };
     ensure!(
         family.len() <= 128 && !family.chars().any(char::is_control),
         "invalid observed filter-family metadata"
     );
-    let display_name = format!("Open Room — {name}");
+    let display_name = name.trim().to_owned();
     let creation_time_ms = u64::try_from(
         SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -478,7 +515,7 @@ pub fn build_package(
         (bits >> 64) as u64,
     );
     let mut calls=vec![call("BeginFilterTransfer","SlotInfo",Some(begin),ResponseKind::UnaryVoid,
-        "Offline candidate: independent name/UUID/time, observed compatible family, 2x2/one section. Optional unknown metadata omitted; acceptance unverified.")?];
+        "Offline candidate: independent name/UUID/time, M10 filter family, 2x2/one section. Optional unknown metadata omitted; acceptance unverified.")?];
     for variant in [0, 2, 4] {
         let r = aligned[0]
             .rates
@@ -556,8 +593,10 @@ pub fn build_package(
         "aggregate coefficient plan exceeds 1 MiB"
     );
     Ok(TransferPackage {
+        level_report:None,
         model_summaries: aligned.iter().enumerate().flat_map(|(speaker,design)|design.rates.iter().map(move |rate|FilterModelSummary {
             speaker:speaker as u32, sample_rate:rate.diagonal.sample_rate,
+            upper_hz:rate.model.upper_hz,
             filter_approximation_error_db:rate.model.max_shape_error_db,
             room_target_residual_db:rate.model.max_target_error_db,
         })).collect(),
@@ -575,9 +614,9 @@ pub fn build_package(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
-    fn fixture() -> (nad_v2::NativeDevice, Vec<native_dsp::NativeDesign>) {
+    pub(crate) fn test_device() -> nad_v2::NativeDevice {
         let dual_rate_variants = (0..6)
             .map(|variant| nad_v2::NativeDualRateInfo {
                 variant,
@@ -595,7 +634,7 @@ mod tests {
                 individual_delays: false,
             })
             .collect();
-        let device = nad_v2::NativeDevice {
+        nad_v2::NativeDevice {
             manufacturer: "NAD".into(),
             model: "M10".into(),
             name: "Test".into(),
@@ -644,7 +683,10 @@ mod tests {
             measurement: None,
             coverage_limited: false,
             notes: vec![],
-        };
+        }
+    }
+    fn fixture() -> (nad_v2::NativeDevice, Vec<native_dsp::NativeDesign>) {
+        let device = test_device();
         let rates = RATES
             .into_iter()
             .enumerate()
@@ -678,6 +720,7 @@ mod tests {
                         max_gain_db: 0.,
                     },
                     model: native_dsp::ModelCheck {
+                        upper_hz: 500.,
                         max_shape_error_db: 0.,
                         max_crossover_phase_error_deg: 0.,
                         worst_shape_hz: 100.,
@@ -703,6 +746,13 @@ mod tests {
             linear_phase_rejection: None,
         };
         (device, vec![design.clone(), design])
+    }
+    #[test]
+    fn stereo_preparation_identifies_the_missing_speaker() {
+        let mut session = crate::session::Session::demo();
+        session.measurements.retain(|m| m.channel == 0);
+        let err = prepare_session_package(&session, &test_device(), 1, "Stereo").unwrap_err();
+        assert!(err.to_string().contains("Right speaker"));
     }
     #[test]
     fn independent_packed_float_wire_vectors() {
@@ -754,6 +804,26 @@ mod tests {
         assert_eq!(p.calls.last().unwrap().payload, Some(vec![8, 1]));
     }
     #[test]
+    fn name_is_exact_in_preview_and_slot_info_with_utf8_limit() {
+        let (d, designs) = fixture();
+        for name in [
+            "  Late night  ",
+            "OpenWave — Jazz",
+            "Café · 6 dB",
+            &"é".repeat(40),
+        ] {
+            let package = build_package(&d, &designs, 1, name).unwrap();
+            let slot =
+                crate::nad_wire::slot_identity(package.calls[0].payload.as_ref().unwrap()).unwrap();
+            assert_eq!(package.name, name.trim());
+            assert_eq!(slot.name, package.name);
+            assert_eq!(slot.index, 1);
+        }
+        for name in ["   ", "Line\nBreak", "A\0B", &"é".repeat(41)] {
+            assert!(build_package(&d, &designs, 1, name).is_err());
+        }
+    }
+    #[test]
     fn rejects_named_and_internal_slots_and_incomplete_metadata() {
         let (mut d, s) = fixture();
         assert!(build_package(&d, &s, 0, "X").is_err());
@@ -763,6 +833,24 @@ mod tests {
         d.slots[1].name.clear();
         d.coverage_limited = true;
         assert!(build_package(&d, &s, 1, "X").is_err());
+    }
+    #[test]
+    fn last_filter_removed_allows_reuse_of_an_empty_zero_slot() {
+        let (mut d, s) = fixture();
+        d.slots[0].name.clear();
+        assert!(build_package(&d, &s, 0, "Stereo").is_err());
+        d.slots[0].filter_type_name.clear();
+        let p = build_package(&d, &s, 0, "Stereo").unwrap();
+        assert_eq!(p.filter_family, "Dirac Live");
+        assert_eq!(p.calls.last().unwrap().payload, Some(vec![]));
+        assert_eq!(
+            crate::nad_wire::slot_identity(p.calls[0].payload.as_ref().unwrap())
+                .unwrap()
+                .index,
+            0
+        );
+        d.slots.pop();
+        assert!(build_package(&d, &s, 0, "Stereo").is_err());
     }
     #[test]
     fn rejects_absent_conflicting_family_and_malformed_names() {
