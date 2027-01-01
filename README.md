@@ -1,3 +1,7 @@
+<p align="center">
+  <img src="docs/images/openwave-icon.png" width="112" height="112" alt="OpenWave app icon">
+</p>
+
 <h1 align="center">OpenWave</h1>
 
 <p align="center"><strong>Shape your sound.</strong><br>
